@@ -1,0 +1,661 @@
+@mt
+
+// Zero-allocation raw-pointer kernels for OS worker threads (@sync/pool).
+// Compiled with mod_id == "mt" so loops omit coroutine preemption polls.
+// Workers must never allocate heap memory, index slices with bounds traps,
+// or resolve uncached FFI symbols.
+
+#ffi
+#math
+#tensor
+
+pub struct MtScratch {
+    pub gemm_tmp c_ptr
+    pub gemm_tmp_floats int
+    pub q8k_qs c_ptr
+    pub q8k_d c_ptr
+    pub q8k_bsums c_ptr
+    pub q8k_cap_rows int
+    pub q8k_cap_cols int
+    pub attn_scores c_ptr
+    pub attn_scores_stride int
+    pub attn_scores_heads int
+}
+
+pub fn empty_scratch() MtScratch {
+    << MtScratch{
+        gemm_tmp: ffi.null(),
+        gemm_tmp_floats: 0,
+        q8k_qs: ffi.null(),
+        q8k_d: ffi.null(),
+        q8k_bsums: ffi.null(),
+        q8k_cap_rows: 0,
+        q8k_cap_cols: 0,
+        attn_scores: ffi.null(),
+        attn_scores_stride: 0,
+        attn_scores_heads: 0
+    }
+}
+
+pub fn new_scratch(gemm_floats int, q8k_rows int, q8k_cols int, attn_heads int, attn_stride int) MtScratch {
+    $s := empty_scratch()
+    unsafe {
+        if gemm_floats > 0 {
+            p := ffi.calloc(gemm_floats * 4)
+            if !ffi.is_null(p) {
+                s.gemm_tmp = p
+                s.gemm_tmp_floats = gemm_floats
+            }
+        }
+        if q8k_rows > 0 && q8k_cols > 0 && tensor.QK_K > 0 {
+            nb := (q8k_cols + tensor.QK_K - 1) / tensor.QK_K
+            cols := nb * tensor.QK_K
+            pqs := ffi.calloc(q8k_rows * cols)
+            pd := ffi.calloc(q8k_rows * nb * 4)
+            pbs := ffi.calloc(q8k_rows * nb * 16 * 8)
+            if !ffi.is_null(pqs) && !ffi.is_null(pd) && !ffi.is_null(pbs) {
+                s.q8k_qs = pqs
+                s.q8k_d = pd
+                s.q8k_bsums = pbs
+                s.q8k_cap_rows = q8k_rows
+                s.q8k_cap_cols = cols
+            } else {
+                if !ffi.is_null(pqs) { ffi.free(pqs) }
+                if !ffi.is_null(pd) { ffi.free(pd) }
+                if !ffi.is_null(pbs) { ffi.free(pbs) }
+            }
+        }
+        if attn_heads > 0 && attn_stride > 0 {
+            pa := ffi.calloc(attn_heads * attn_stride * 4)
+            if !ffi.is_null(pa) {
+                s.attn_scores = pa
+                s.attn_scores_heads = attn_heads
+                s.attn_scores_stride = attn_stride
+            }
+        }
+    }
+    << s
+}
+
+pub fn (s $&MtScratch) close() {
+    unsafe {
+        if !ffi.is_null(s.gemm_tmp) {
+            ffi.free(s.gemm_tmp)
+            s.gemm_tmp = ffi.null()
+        }
+        if !ffi.is_null(s.q8k_qs) {
+            ffi.free(s.q8k_qs)
+            s.q8k_qs = ffi.null()
+        }
+        if !ffi.is_null(s.q8k_d) {
+            ffi.free(s.q8k_d)
+            s.q8k_d = ffi.null()
+        }
+        if !ffi.is_null(s.q8k_bsums) {
+            ffi.free(s.q8k_bsums)
+            s.q8k_bsums = ffi.null()
+        }
+        if !ffi.is_null(s.attn_scores) {
+            ffi.free(s.attn_scores)
+            s.attn_scores = ffi.null()
+        }
+    }
+    s.gemm_tmp_floats = 0
+    s.q8k_cap_rows = 0
+    s.q8k_cap_cols = 0
+    s.attn_scores_stride = 0
+    s.attn_scores_heads = 0
+}
+
+unsafe fn scatter_tile_rows(out_p c_ptr, tmp_p c_ptr, m_cnt int, total_rows int, rt int, tr int) {
+    pairs := tr / 2
+    rem := tr & 1
+    for mi in 0:m_cnt {
+        src_row := ffi.offset(tmp_p, mi * tr * 4)
+        dst_row := ffi.offset(out_p, (mi * total_rows + rt) * 4)
+        for p in 0:pairs {
+            o8 := p * 8
+            ffi.write_i64(dst_row, o8, ffi.read_i64(src_row, o8))
+        }
+        if rem != 0 {
+            o4 := (tr - 1) * 4
+            ffi.write_f32(dst_row, o4, ffi.read_f32(src_row, o4))
+        }
+    }
+}
+
+// Row-sharded L1/L2-tiled Q4_0_P4K4 x Q8_0 decode GEMV (dynamic work-stealing).
+// ctx: 0=out_p, 8=qs_p, 16=ws_p, 24=xq_p, 32=xs_p, 40=nb, 48=off, 56=total_rows, 80=step, 448=next_row
+pub fn worker_q4_p4k4_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gb0 := off + (r0 / 4) * nb
+            tensor.raw_gemv4_q4_0_p4k4_f16_q8_0(
+                ffi.offset(out_p, r0 * 4),
+                ffi.offset(qs_p, gb0 * 64),
+                ffi.offset(ws_p, gb0 * 8),
+                xq_p,
+                xs_p,
+                (r1 - r0) / 4,
+                nb
+            )
+        }
+    }
+}
+
+// Row-sharded Q8_0_P4K4 x Q8_0 decode GEMV (dynamic work-stealing).
+// ctx: 0=out_p, 8=qs_p, 16=ws_p, 24=xq_p, 32=xs_p, 40=nb, 48=off, 56=total_rows, 80=step, 448=next_row
+pub fn worker_q8_p4k4_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gb0 := off + (r0 / 4) * nb
+            tensor.raw_gemv4_q8_0_p4k4_f16_q8_0(
+                ffi.offset(out_p, r0 * 4),
+                ffi.offset(qs_p, gb0 * 128),
+                ffi.offset(ws_p, gb0 * 8),
+                xq_p,
+                xs_p,
+                (r1 - r0) / 4,
+                nb
+            )
+        }
+    }
+}
+
+// Row-sharded F32 decode GEMV (dynamic work-stealing).
+// ctx: 0=out_p, 8=w_p, 24=x_p, 40=cols, 48=off, 56=total_rows, 80=step, 448=next_row
+pub fn worker_f32_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        x_p := ffi.read_ptr(ctx, 24)
+        cols := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            tensor.raw_gemv4_f32(
+                ffi.offset(out_p, r0 * 4),
+                ffi.offset(w_p, (off + r0 * cols) * 4),
+                x_p,
+                r1 - r0,
+                cols
+            )
+        }
+    }
+}
+
+// Row-sharded L1/L2-tiled Q4_0_P4K4 x Q8_0 prefill GEMM (dynamic work-stealing).
+// ctx: 0=out_p, 8=qs_p, 16=ws_p, 24=xq_p, 32=xs_p, 40=nb, 48=off, 56=total_rows, 64=m_cnt, 72=gemm_tmp, 80=step, 448=next_row
+pub fn worker_q4_p4k4_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        gemm_tmp := ffi.read_ptr(ctx, 72)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            $rt := r0
+            while rt < r1 {
+                $tr := r1 - rt
+                if tr > 128 { tr = 128 }
+                tmp_p := ffi.offset(gemm_tmp, rt * m_cnt * 4)
+                gb0 := off + (rt / 4) * nb
+                tensor.raw_gemm4x8_q4_0_p4k4_signed_f16_q8_0(
+                    tmp_p,
+                    ffi.offset(qs_p, gb0 * 64),
+                    ffi.offset(ws_p, gb0 * 8),
+                    xq_p,
+                    xs_p,
+                    m_cnt,
+                    tr / 4,
+                    nb
+                )
+                scatter_tile_rows(out_p, tmp_p, m_cnt, total_rows, rt, tr)
+                rt += tr
+            }
+        }
+    }
+}
+
+// Row-sharded L1/L2-tiled Q8_0_P4K4 x Q8_0 prefill GEMM (dynamic work-stealing).
+// ctx: 0=out_p, 8=qs_p, 16=ws_p, 24=xq_p, 32=xs_p, 40=nb, 48=off, 56=total_rows, 64=m_cnt, 72=gemm_tmp, 80=step, 448=next_row
+pub fn worker_q8_p4k4_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        qs_p := ffi.read_ptr(ctx, 8)
+        ws_p := ffi.read_ptr(ctx, 16)
+        xq_p := ffi.read_ptr(ctx, 24)
+        xs_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        gemm_tmp := ffi.read_ptr(ctx, 72)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            $rt := r0
+            while rt < r1 {
+                $tr := r1 - rt
+                if tr > 128 { tr = 128 }
+                tmp_p := ffi.offset(gemm_tmp, rt * m_cnt * 4)
+                gb0 := off + (rt / 4) * nb
+                tensor.raw_gemm4x8_q8_0_p4k4_f16_q8_0(
+                    tmp_p,
+                    ffi.offset(qs_p, gb0 * 128),
+                    ffi.offset(ws_p, gb0 * 8),
+                    xq_p,
+                    xs_p,
+                    m_cnt,
+                    tr / 4,
+                    nb
+                )
+                scatter_tile_rows(out_p, tmp_p, m_cnt, total_rows, rt, tr)
+                rt += tr
+            }
+        }
+    }
+}
+
+// Row-sharded L1/L2-tiled F32 prefill GEMM (dynamic work-stealing).
+// ctx: 0=out_p, 8=w_p, 24=x_p, 40=cols, 48=off, 56=total_rows, 64=m_cnt, 72=gemm_tmp, 80=step, 448=next_row
+pub fn worker_f32_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        x_p := ffi.read_ptr(ctx, 24)
+        cols := ffi.read_i64(ctx, 40)
+        off := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        gemm_tmp := ffi.read_ptr(ctx, 72)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            $rt := r0
+            while rt < r1 {
+                $tr := r1 - rt
+                if tr > 64 { tr = 64 }
+                tmp_p := ffi.offset(gemm_tmp, rt * m_cnt * 4)
+                tensor.raw_gemm4x4_f32(
+                    tmp_p,
+                    ffi.offset(w_p, (off + rt * cols) * 4),
+                    x_p,
+                    m_cnt,
+                    tr,
+                    cols
+                )
+                scatter_tile_rows(out_p, tmp_p, m_cnt, total_rows, rt, tr)
+                rt += tr
+            }
+        }
+    }
+}
+
+// Bit-exact raw-pointer Q8_K activation quantizer matching tensor.quantize_q8_k_row.
+pub unsafe fn quantize_q8_k_range_raw(x_p c_ptr, qs_p c_ptr, d_p c_ptr, bs_p c_ptr, mi0 int, mi1 int, nb int) {
+    if nb <= 0 { << }
+    cols := nb * tensor.QK_K
+    for mi in mi0:mi1 {
+        x_row := ffi.offset(x_p, mi * cols * 4)
+        qs_row := ffi.offset(qs_p, mi * cols)
+        d_row := ffi.offset(d_p, mi * nb * 4)
+        bs_row := ffi.offset(bs_p, mi * nb * 128)
+        for b in 0:nb {
+            xb := b * tensor.QK_K
+            $amax := 0.0
+            for i in 0:tensor.QK_K {
+                $v := f64(ffi.read_f32(x_row, (xb + i) * 4))
+                if v < 0.0 { v = -v }
+                if v > amax { amax = v }
+            }
+            scale := f32(amax / 127.0)
+            ffi.write_f32(d_row, b * 4, scale)
+            $inv := 0.0
+            if f64(scale) != 0.0 { inv = 1.0 / f64(scale) }
+            for s in 0:16 {
+                $bsum := 0
+                s_off := s * 16
+                for l in 0:16 {
+                    vf := f64(ffi.read_f32(x_row, (xb + s_off + l) * 4)) * inv
+                    $q := 0
+                    if vf >= 0.0 { q = int(vf + 0.5) } else { q = -int(0.5 - vf) }
+                    if q > 127 { q = 127 }
+                    if q < -127 { q = -127 }
+                    ffi.write_i8(qs_row, xb + s_off + l, i8(q))
+                    bsum += q
+                }
+                ffi.write_i64(bs_row, (b * 16 + s) * 8, bsum)
+            }
+        }
+    }
+}
+
+// ctx: 0=x_p, 8=qs_p, 16=d_p, 24=bs_p, 32=nb
+pub fn worker_quantize_q8_k_rows(ctx c_ptr, mi0 int, mi1 int) {
+    unsafe {
+        quantize_q8_k_range_raw(
+            ffi.read_ptr(ctx, 0),
+            ffi.read_ptr(ctx, 8),
+            ffi.read_ptr(ctx, 16),
+            ffi.read_ptr(ctx, 24),
+            mi0,
+            mi1,
+            ffi.read_i64(ctx, 32)
+        )
+    }
+}
+
+pub unsafe fn gemm_q4k_q8k_rows_raw(out_p c_ptr, w_p c_ptr, start int, qs_p c_ptr, d_p c_ptr, bs_p c_ptr,
+                                    r0 int, r1 int, total_rows int, m_cnt int, nb int) {
+    cols := nb * tensor.QK_K
+    row_bytes := nb * tensor.Q4_K_BYTES
+    for r in r0:r1 {
+        wr := ffi.offset(w_p, start + r * row_bytes)
+        for mi in 0:m_cnt {
+            v := tensor.raw_dot_q4_k_q8_k_f32(
+                wr,
+                ffi.offset(qs_p, mi * cols),
+                ffi.offset(d_p, mi * nb * 4),
+                ffi.offset(bs_p, mi * nb * 128),
+                nb
+            )
+            ffi.write_f32(out_p, (mi * total_rows + r) * 4, v)
+        }
+    }
+}
+
+pub unsafe fn gemm_q5k_q8k_rows_raw(out_p c_ptr, w_p c_ptr, start int, qs_p c_ptr, d_p c_ptr, bs_p c_ptr,
+                                    r0 int, r1 int, total_rows int, m_cnt int, nb int) {
+    cols := nb * tensor.QK_K
+    row_bytes := nb * tensor.Q5_K_BYTES
+    for r in r0:r1 {
+        wr := ffi.offset(w_p, start + r * row_bytes)
+        for mi in 0:m_cnt {
+            v := tensor.raw_dot_q5_k_q8_k_f32(
+                wr,
+                ffi.offset(qs_p, mi * cols),
+                ffi.offset(d_p, mi * nb * 4),
+                ffi.offset(bs_p, mi * nb * 128),
+                nb
+            )
+            ffi.write_f32(out_p, (mi * total_rows + r) * 4, v)
+        }
+    }
+}
+
+pub unsafe fn gemm_q6k_q8k_rows_raw(out_p c_ptr, w_p c_ptr, start int, qs_p c_ptr, d_p c_ptr,
+                                    r0 int, r1 int, total_rows int, m_cnt int, nb int) {
+    cols := nb * tensor.QK_K
+    row_bytes := nb * tensor.Q6_K_BYTES
+    for r in r0:r1 {
+        wr := ffi.offset(w_p, start + r * row_bytes)
+        for mi in 0:m_cnt {
+            v := tensor.raw_dot_q6_k_q8_k_f32(
+                wr,
+                ffi.offset(qs_p, mi * cols),
+                ffi.offset(d_p, mi * nb * 4),
+                nb
+            )
+            ffi.write_f32(out_p, (mi * total_rows + r) * 4, v)
+        }
+    }
+}
+
+// ctx: 0=out_p, 8=w_p, 16=bs_p, 24=qs_p, 32=d_p, 40=nb, 48=start, 56=total_rows, 64=m_cnt, 80=step, 448=next_row
+pub fn worker_q4k_q8k_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        bs_p := ffi.read_ptr(ctx, 16)
+        qs_p := ffi.read_ptr(ctx, 24)
+        d_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        start := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gemm_q4k_q8k_rows_raw(out_p, w_p, start, qs_p, d_p, bs_p, r0, r1, total_rows, m_cnt, nb)
+        }
+    }
+}
+
+pub fn worker_q5k_q8k_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        bs_p := ffi.read_ptr(ctx, 16)
+        qs_p := ffi.read_ptr(ctx, 24)
+        d_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        start := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gemm_q5k_q8k_rows_raw(out_p, w_p, start, qs_p, d_p, bs_p, r0, r1, total_rows, m_cnt, nb)
+        }
+    }
+}
+
+pub fn worker_q6k_q8k_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        qs_p := ffi.read_ptr(ctx, 24)
+        d_p := ffi.read_ptr(ctx, 32)
+        nb := ffi.read_i64(ctx, 40)
+        start := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gemm_q6k_q8k_rows_raw(out_p, w_p, start, qs_p, d_p, r0, r1, total_rows, m_cnt, nb)
+        }
+    }
+}
+
+// Parallel SiLU-mul activation worker: hb[i] = silu(hb[i]) * hb2[i].
+// ctx: 0=hb_p, 8=hb2_p, 16=total_n, 24=step, 448=next_i
+pub fn worker_silu_mul_f32(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        hb_p := ffi.read_ptr(ctx, 0)
+        hb2_p := ffi.read_ptr(ctx, 8)
+        total_n := ffi.read_i64(ctx, 16)
+        $step := ffi.read_i64(ctx, 24)
+        if step < 64 { step = 64 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            i0 := atomic_add(p_next, step)
+            if i0 >= total_n { <- }
+            $i1 := i0 + step
+            if i1 > total_n { i1 = total_n }
+            for i in i0:i1 {
+                o := i * 4
+                g := ffi.read_f32(hb_p, o)
+                silu := f32(f64(g) / (1.0 + math.exp(f64(-g))))
+                ffi.write_f32(hb_p, o, silu * ffi.read_f32(hb2_p, o))
+            }
+        }
+    }
+}
+
+// Parallel multi-head F32 causal paged attention worker (dynamic work-stealing).
+// ctx:
+//   0=q_p, 8=xb_p, 16=k_blocks_p, 24=v_blocks_p, 32=bt_p, 40=scores_p,
+//   48=output_count, 56=q_row_stride, 64=head_dim, 72=kv_mul, 80=layer_off,
+//   88=block_stride, 96=kv_dim, 104=score_stride, 112=inv_sqrt_d(f32),
+//   120..247=row_pos[0..31](i32), 248..375=row_bt[0..31](i32),
+//   384=n_heads, 448=next_head
+pub fn worker_attn_f32_heads(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        q_p := ffi.read_ptr(ctx, 0)
+        xb_p := ffi.read_ptr(ctx, 8)
+        k_blocks_p := ffi.read_ptr(ctx, 16)
+        v_blocks_p := ffi.read_ptr(ctx, 24)
+        bt_p := ffi.read_ptr(ctx, 32)
+        scores_p := ffi.read_ptr(ctx, 40)
+        output_count := ffi.read_i64(ctx, 48)
+        q_row_stride := ffi.read_i64(ctx, 56)
+        head_dim := ffi.read_i64(ctx, 64)
+        kv_mul := ffi.read_i64(ctx, 72)
+        layer_off := ffi.read_i64(ctx, 80)
+        block_stride := ffi.read_i64(ctx, 88)
+        kv_dim := ffi.read_i64(ctx, 96)
+        score_stride := ffi.read_i64(ctx, 104)
+        inv_sqrt_d := ffi.read_f32(ctx, 112)
+        n_heads := ffi.read_i64(ctx, 384)
+        if kv_mul <= 0 { << }
+        hd4 := head_dim / 4
+        p_next := ffi.offset(ctx, 448)
+
+        while true {
+            h := atomic_add(p_next, 1)
+            if h >= n_heads { <- }
+            sc_h := ffi.offset(scores_p, h * score_stride * 4)
+            kv_base := layer_off + (h / kv_mul) * head_dim
+            for t in 0:output_count {
+                pos := int(ffi.read_i32(ctx, 120 + t * 4))
+                bt_off := int(ffi.read_i32(ctx, 248 + t * 4))
+                seq_len := pos + 1
+                q_row := ffi.offset(q_p, (t * q_row_stride + h * head_dim) * 4)
+                out_row := ffi.offset(xb_p, (t * q_row_stride + h * head_dim) * 4)
+
+                $max_v := f32(-1e30)
+                for ti in 0:seq_len {
+                    pb := ffi.read_i64(bt_p, (bt_off + (ti >> 4)) * 8)
+                    k_row := ffi.offset(k_blocks_p, (pb * block_stride + kv_base + (ti & 15) * kv_dim) * 4)
+                    $s0 := f32(0)
+                    $s1 := f32(0)
+                    $s2 := f32(0)
+                    $s3 := f32(0)
+                    for d4 in 0:hd4 {
+                        j := d4 * 16
+                        s0 += ffi.read_f32(q_row, j) * ffi.read_f32(k_row, j)
+                        s1 += ffi.read_f32(q_row, j + 4) * ffi.read_f32(k_row, j + 4)
+                        s2 += ffi.read_f32(q_row, j + 8) * ffi.read_f32(k_row, j + 8)
+                        s3 += ffi.read_f32(q_row, j + 12) * ffi.read_f32(k_row, j + 12)
+                    }
+                    $dr := hd4 * 4
+                    while dr < head_dim {
+                        j := dr * 4
+                        s0 += ffi.read_f32(q_row, j) * ffi.read_f32(k_row, j)
+                        dr += 1
+                    }
+                    v := ((s0 + s1) + (s2 + s3)) * inv_sqrt_d
+                    ffi.write_f32(sc_h, ti * 4, v)
+                    if ti == 0 || v > max_v { max_v = v }
+                }
+
+                $sum_v := 0.0
+                for ti in 0:seq_len {
+                    sc := ffi.read_f32(sc_h, ti * 4)
+                    ew := f32(math.exp(f64(sc - max_v)))
+                    ffi.write_f32(sc_h, ti * 4, ew)
+                    sum_v += f64(ew)
+                }
+                inv_sum := f32(1.0 / sum_v)
+
+                for d in 0:head_dim {
+                    ffi.write_f32(out_row, d * 4, f32(0))
+                }
+                for ti in 0:seq_len {
+                    w := ffi.read_f32(sc_h, ti * 4) * inv_sum
+                    pb := ffi.read_i64(bt_p, (bt_off + (ti >> 4)) * 8)
+                    v_row := ffi.offset(v_blocks_p, (pb * block_stride + kv_base + (ti & 15) * kv_dim) * 4)
+                    for d4 in 0:hd4 {
+                        j := d4 * 16
+                        ffi.write_f32(out_row, j, ffi.read_f32(out_row, j) + w * ffi.read_f32(v_row, j))
+                        ffi.write_f32(out_row, j + 4, ffi.read_f32(out_row, j + 4) + w * ffi.read_f32(v_row, j + 4))
+                        ffi.write_f32(out_row, j + 8, ffi.read_f32(out_row, j + 8) + w * ffi.read_f32(v_row, j + 8))
+                        ffi.write_f32(out_row, j + 12, ffi.read_f32(out_row, j + 12) + w * ffi.read_f32(v_row, j + 12))
+                    }
+                    $dr := hd4 * 4
+                    while dr < head_dim {
+                        j := dr * 4
+                        ffi.write_f32(out_row, j, ffi.read_f32(out_row, j) + w * ffi.read_f32(v_row, j))
+                        dr += 1
+                    }
+                }
+            }
+        }
+    }
+}

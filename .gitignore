@@ -1,0 +1,26 @@
+# Local records and generated artifacts
+build/
+/xllm
+/xllm-strict
+*.exe
+*.o
+*.a
+*.tmp
+*.log
+*.gguf
+*.safetensors
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.xu-deps.lck
+
+# Local-only maintainer docs and instructions
+/docs/
+/reports/
+/notes/
+/tmp/
+/AGENTS.md
+/CLAUDE.md
+/REPOSITORIES.md
+/GITHUB_IDENTITY.local.md
