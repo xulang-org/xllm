@@ -26,9 +26,9 @@ def max_seq_logit_diff(seq_a, seq_b):
     return worst
 
 
-def verify_gpu_vs_cpu(exe, model_path, label, cpu_verify_cmd, want_fmt, tol, want_ngl, want_zero_copy=None):
+def verify_gpu_vs_cpu(exe, model_path, label, cpu_verify_cmd, want_fmt, tol, want_ngl, want_zero_copy=None, gpu_extra=None):
     cpu_out = tx.run([exe, cpu_verify_cmd, str(model_path)])
-    gpu_out = tx.run([exe, "verify", str(model_path), "--gpu"])
+    gpu_out = tx.run([exe, "verify", str(model_path), "--gpu", *(gpu_extra or [])])
     seq_c, cb_c, meta_c = tx.parse_verify(cpu_out)
     seq_g, cb_g, meta_g = tx.parse_verify(gpu_out)
 
@@ -210,6 +210,7 @@ def main():
             tx.write_gguf_q4_0(kpath, tx.CFG, tensors, quant_mode=kq)
             verify_gpu_vs_cpu(exe, kpath, f"{kq}_mmap_nocopy", "verify", kq, 2e-2, tx.CFG["n_layers"], want_zero_copy=True)
             if kq == "q4_k":
+                verify_gpu_vs_cpu(exe, kpath, "q4_k_kv_f16", "verify", kq, 2e-2, tx.CFG["n_layers"], want_zero_copy=True, gpu_extra=["--kv-dtype", "f16"])
                 verify_partial_offload(exe, kpath, "q4_k_partial", "verify", 2e-2, ngl=1)
 
         # 2. Architectural variants: Qwen2 biases + qk_norm, Gemma2 (post_norms + GeGLU + softcaps + embed_scale)
@@ -297,21 +298,24 @@ def main():
                     _, _, _, _, _, f32act_toks, _ = bench_one(
                         exe, mpath, ["16", "single", str(plen), "--threads", "4"], bench_cmd="bench-f32act"
                     )
-                results = []
-                for name, extra in (
+                cases = [
                     ("CPU 1T", ["--threads", "1"]),
                     ("CPU 4T", ["--threads", "4"]),
                     ("CPU 8T", ["--threads", "8"]),
                     ("Metal --gpu", ["--gpu"]),
-                ):
+                ]
+                if plen == 256:
+                    cases.append(("Metal f16kv", ["--gpu", "--kv-dtype", "f16"]))
+                results = []
+                for name, extra in cases:
                     pt, dt, _, ttft, p50, toks, st = bench_one(exe, mpath, ["16", "single", str(plen), *extra])
-                    if name == "Metal --gpu":
+                    if name.startswith("Metal"):
                         assert int(st.get("metal_layers", 0)) == big_cfg["n_layers"], st
                         if fmt == "q4_k":
                             assert st.get("metal_zero_copy") == "true", st
-                            assert toks == cpu_ref, f"{fmt_label} P={plen} Metal vs CPU-1T divergence: {toks} vs {cpu_ref}"
+                            assert toks == cpu_ref, f"{fmt_label} P={plen} {name} vs CPU-1T divergence: {toks} vs {cpu_ref}"
                         else:
-                            assert toks == f32act_toks, f"{fmt_label} P={plen} Metal vs CPU-f32act divergence: {toks} vs {f32act_toks}"
+                            assert toks == f32act_toks, f"{fmt_label} P={plen} {name} vs CPU-f32act divergence: {toks} vs {f32act_toks}"
                     else:
                         if cpu_ref is None:
                             cpu_ref = toks

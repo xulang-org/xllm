@@ -9,6 +9,8 @@
 #math
 #tensor
 
+pub const IQ3_S_BYTES = 110
+
 pub struct MtScratch {
     pub gemm_tmp c_ptr
     pub gemm_tmp_floats int
@@ -20,6 +22,7 @@ pub struct MtScratch {
     pub attn_scores c_ptr
     pub attn_scores_stride int
     pub attn_scores_heads int
+    pub iq3s_grid c_ptr
 }
 
 pub fn empty_scratch() MtScratch {
@@ -33,13 +36,19 @@ pub fn empty_scratch() MtScratch {
         q8k_cap_cols: 0,
         attn_scores: ffi.null(),
         attn_scores_stride: 0,
-        attn_scores_heads: 0
+        attn_scores_heads: 0,
+        iq3s_grid: ffi.null()
     }
 }
 
 pub fn new_scratch(gemm_floats int, q8k_rows int, q8k_cols int, attn_heads int, attn_stride int) MtScratch {
     $s := empty_scratch()
     unsafe {
+        pg := ffi.calloc(512 * 4)
+        if !ffi.is_null(pg) {
+            fill_iq3s_grid(pg)
+            s.iq3s_grid = pg
+        }
         if gemm_floats > 0 {
             p := ffi.calloc(gemm_floats * 4)
             if !ffi.is_null(p) {
@@ -98,6 +107,10 @@ pub fn (s $&MtScratch) close() {
         if !ffi.is_null(s.attn_scores) {
             ffi.free(s.attn_scores)
             s.attn_scores = ffi.null()
+        }
+        if !ffi.is_null(s.iq3s_grid) {
+            ffi.free(s.iq3s_grid)
+            s.iq3s_grid = ffi.null()
         }
     }
     s.gemm_tmp_floats = 0
@@ -656,6 +669,287 @@ pub fn worker_attn_f32_heads(ctx c_ptr, _w0 int, _w1 int) {
                     }
                 }
             }
+        }
+    }
+}
+
+pub unsafe fn fill_iq3s_grid(dst c_ptr) {
+    vals := [
+        u32(0x01010101), u32(0x01010103), u32(0x01010105), u32(0x0101010b), u32(0x0101010f), u32(0x01010301), u32(0x01010303), u32(0x01010305),
+        u32(0x01010309), u32(0x0101030d), u32(0x01010501), u32(0x01010503), u32(0x0101050b), u32(0x01010707), u32(0x01010901), u32(0x01010905),
+        u32(0x0101090b), u32(0x0101090f), u32(0x01010b03), u32(0x01010b07), u32(0x01010d01), u32(0x01010d05), u32(0x01010f03), u32(0x01010f09),
+        u32(0x01010f0f), u32(0x01030101), u32(0x01030103), u32(0x01030105), u32(0x01030109), u32(0x01030301), u32(0x01030303), u32(0x0103030b),
+        u32(0x01030501), u32(0x01030507), u32(0x0103050f), u32(0x01030703), u32(0x0103070b), u32(0x01030909), u32(0x01030d03), u32(0x01030d0b),
+        u32(0x01030f05), u32(0x01050101), u32(0x01050103), u32(0x0105010b), u32(0x0105010f), u32(0x01050301), u32(0x01050307), u32(0x0105030d),
+        u32(0x01050503), u32(0x0105050b), u32(0x01050701), u32(0x01050709), u32(0x01050905), u32(0x0105090b), u32(0x0105090f), u32(0x01050b03),
+        u32(0x01050b07), u32(0x01050f01), u32(0x01050f07), u32(0x01070107), u32(0x01070303), u32(0x0107030b), u32(0x01070501), u32(0x01070505),
+        u32(0x01070703), u32(0x01070707), u32(0x0107070d), u32(0x01070909), u32(0x01070b01), u32(0x01070b05), u32(0x01070d0f), u32(0x01070f03),
+        u32(0x01070f0b), u32(0x01090101), u32(0x01090307), u32(0x0109030f), u32(0x01090503), u32(0x01090509), u32(0x01090705), u32(0x01090901),
+        u32(0x01090907), u32(0x01090b03), u32(0x01090f01), u32(0x010b0105), u32(0x010b0109), u32(0x010b0501), u32(0x010b0505), u32(0x010b050d),
+        u32(0x010b0707), u32(0x010b0903), u32(0x010b090b), u32(0x010b090f), u32(0x010b0d0d), u32(0x010b0f07), u32(0x010d010d), u32(0x010d0303),
+        u32(0x010d0307), u32(0x010d0703), u32(0x010d0b05), u32(0x010d0f03), u32(0x010f0101), u32(0x010f0105), u32(0x010f0109), u32(0x010f0501),
+        u32(0x010f0505), u32(0x010f050d), u32(0x010f0707), u32(0x010f0b01), u32(0x010f0b09), u32(0x03010101), u32(0x03010103), u32(0x03010105),
+        u32(0x03010109), u32(0x03010301), u32(0x03010303), u32(0x03010307), u32(0x0301030b), u32(0x0301030f), u32(0x03010501), u32(0x03010505),
+        u32(0x03010703), u32(0x03010709), u32(0x0301070d), u32(0x03010b09), u32(0x03010b0d), u32(0x03010d03), u32(0x03010f05), u32(0x03030101),
+        u32(0x03030103), u32(0x03030107), u32(0x0303010d), u32(0x03030301), u32(0x03030309), u32(0x03030503), u32(0x03030701), u32(0x03030707),
+        u32(0x03030903), u32(0x03030b01), u32(0x03030b05), u32(0x03030f01), u32(0x03030f0d), u32(0x03050101), u32(0x03050305), u32(0x0305030b),
+        u32(0x0305030f), u32(0x03050501), u32(0x03050509), u32(0x03050705), u32(0x03050901), u32(0x03050907), u32(0x03050b0b), u32(0x03050d01),
+        u32(0x03050f05), u32(0x03070103), u32(0x03070109), u32(0x0307010f), u32(0x03070301), u32(0x03070307), u32(0x03070503), u32(0x0307050f),
+        u32(0x03070701), u32(0x03070709), u32(0x03070903), u32(0x03070d05), u32(0x03070f01), u32(0x03090107), u32(0x0309010b), u32(0x03090305),
+        u32(0x03090309), u32(0x03090703), u32(0x03090707), u32(0x03090905), u32(0x0309090d), u32(0x03090b01), u32(0x03090b09), u32(0x030b0103),
+        u32(0x030b0301), u32(0x030b0307), u32(0x030b0503), u32(0x030b0701), u32(0x030b0705), u32(0x030b0b03), u32(0x030d0501), u32(0x030d0509),
+        u32(0x030d050f), u32(0x030d0909), u32(0x030d090d), u32(0x030f0103), u32(0x030f0107), u32(0x030f0301), u32(0x030f0305), u32(0x030f0503),
+        u32(0x030f070b), u32(0x030f0903), u32(0x030f0d05), u32(0x030f0f01), u32(0x05010101), u32(0x05010103), u32(0x05010107), u32(0x0501010b),
+        u32(0x0501010f), u32(0x05010301), u32(0x05010305), u32(0x05010309), u32(0x0501030d), u32(0x05010503), u32(0x05010507), u32(0x0501050f),
+        u32(0x05010701), u32(0x05010705), u32(0x05010903), u32(0x05010907), u32(0x0501090b), u32(0x05010b01), u32(0x05010b05), u32(0x05010d0f),
+        u32(0x05010f01), u32(0x05010f07), u32(0x05010f0b), u32(0x05030101), u32(0x05030105), u32(0x05030301), u32(0x05030307), u32(0x0503030f),
+        u32(0x05030505), u32(0x0503050b), u32(0x05030703), u32(0x05030709), u32(0x05030905), u32(0x05030b03), u32(0x05050103), u32(0x05050109),
+        u32(0x0505010f), u32(0x05050503), u32(0x05050507), u32(0x05050701), u32(0x0505070f), u32(0x05050903), u32(0x05050b07), u32(0x05050b0f),
+        u32(0x05050f03), u32(0x05050f09), u32(0x05070101), u32(0x05070105), u32(0x0507010b), u32(0x05070303), u32(0x05070505), u32(0x05070509),
+        u32(0x05070703), u32(0x05070707), u32(0x05070905), u32(0x05070b01), u32(0x05070d0d), u32(0x05090103), u32(0x0509010f), u32(0x05090501),
+        u32(0x05090507), u32(0x05090705), u32(0x0509070b), u32(0x05090903), u32(0x05090f05), u32(0x05090f0b), u32(0x050b0109), u32(0x050b0303),
+        u32(0x050b0505), u32(0x050b070f), u32(0x050b0901), u32(0x050b0b07), u32(0x050b0f01), u32(0x050d0101), u32(0x050d0105), u32(0x050d010f),
+        u32(0x050d0503), u32(0x050d0b0b), u32(0x050d0d03), u32(0x050f010b), u32(0x050f0303), u32(0x050f050d), u32(0x050f0701), u32(0x050f0907),
+        u32(0x050f0b01), u32(0x07010105), u32(0x07010303), u32(0x07010307), u32(0x0701030b), u32(0x0701030f), u32(0x07010505), u32(0x07010703),
+        u32(0x07010707), u32(0x0701070b), u32(0x07010905), u32(0x07010909), u32(0x0701090f), u32(0x07010b03), u32(0x07010d07), u32(0x07010f03),
+        u32(0x07030103), u32(0x07030107), u32(0x0703010b), u32(0x07030309), u32(0x07030503), u32(0x07030507), u32(0x07030901), u32(0x07030d01),
+        u32(0x07030f05), u32(0x07030f0d), u32(0x07050101), u32(0x07050305), u32(0x07050501), u32(0x07050705), u32(0x07050709), u32(0x07050b01),
+        u32(0x07070103), u32(0x07070301), u32(0x07070309), u32(0x07070503), u32(0x07070507), u32(0x0707050f), u32(0x07070701), u32(0x07070903),
+        u32(0x07070907), u32(0x0707090f), u32(0x07070b0b), u32(0x07070f07), u32(0x07090107), u32(0x07090303), u32(0x0709030d), u32(0x07090505),
+        u32(0x07090703), u32(0x07090b05), u32(0x07090d01), u32(0x07090d09), u32(0x070b0103), u32(0x070b0301), u32(0x070b0305), u32(0x070b050b),
+        u32(0x070b0705), u32(0x070b0909), u32(0x070b0b0d), u32(0x070b0f07), u32(0x070d030d), u32(0x070d0903), u32(0x070f0103), u32(0x070f0107),
+        u32(0x070f0501), u32(0x070f0505), u32(0x070f070b), u32(0x09010101), u32(0x09010109), u32(0x09010305), u32(0x09010501), u32(0x09010509),
+        u32(0x0901050f), u32(0x09010705), u32(0x09010903), u32(0x09010b01), u32(0x09010f01), u32(0x09030105), u32(0x0903010f), u32(0x09030303),
+        u32(0x09030307), u32(0x09030505), u32(0x09030701), u32(0x0903070b), u32(0x09030907), u32(0x09030b03), u32(0x09030b0b), u32(0x09050103),
+        u32(0x09050107), u32(0x09050301), u32(0x0905030b), u32(0x09050503), u32(0x09050707), u32(0x09050901), u32(0x09050b0f), u32(0x09050d05),
+        u32(0x09050f01), u32(0x09070109), u32(0x09070303), u32(0x09070307), u32(0x09070501), u32(0x09070505), u32(0x09070703), u32(0x0907070b),
+        u32(0x09090101), u32(0x09090105), u32(0x09090509), u32(0x0909070f), u32(0x09090901), u32(0x09090f03), u32(0x090b010b), u32(0x090b010f),
+        u32(0x090b0503), u32(0x090b0d05), u32(0x090d0307), u32(0x090d0709), u32(0x090d0d01), u32(0x090f0301), u32(0x090f030b), u32(0x090f0701),
+        u32(0x090f0907), u32(0x090f0b03), u32(0x0b010105), u32(0x0b010301), u32(0x0b010309), u32(0x0b010505), u32(0x0b010901), u32(0x0b010909),
+        u32(0x0b01090f), u32(0x0b010b05), u32(0x0b010d0d), u32(0x0b010f09), u32(0x0b030103), u32(0x0b030107), u32(0x0b03010b), u32(0x0b030305),
+        u32(0x0b030503), u32(0x0b030705), u32(0x0b030f05), u32(0x0b050101), u32(0x0b050303), u32(0x0b050507), u32(0x0b050701), u32(0x0b05070d),
+        u32(0x0b050b07), u32(0x0b070105), u32(0x0b07010f), u32(0x0b070301), u32(0x0b07050f), u32(0x0b070909), u32(0x0b070b03), u32(0x0b070d0b),
+        u32(0x0b070f07), u32(0x0b090103), u32(0x0b090109), u32(0x0b090501), u32(0x0b090705), u32(0x0b09090d), u32(0x0b0b0305), u32(0x0b0b050d),
+        u32(0x0b0b0b03), u32(0x0b0b0b07), u32(0x0b0d0905), u32(0x0b0f0105), u32(0x0b0f0109), u32(0x0b0f0505), u32(0x0d010303), u32(0x0d010307),
+        u32(0x0d01030b), u32(0x0d010703), u32(0x0d010707), u32(0x0d010d01), u32(0x0d030101), u32(0x0d030501), u32(0x0d03050f), u32(0x0d030d09),
+        u32(0x0d050305), u32(0x0d050709), u32(0x0d050905), u32(0x0d050b0b), u32(0x0d050d05), u32(0x0d050f01), u32(0x0d070101), u32(0x0d070309),
+        u32(0x0d070503), u32(0x0d070901), u32(0x0d09050b), u32(0x0d090907), u32(0x0d090d05), u32(0x0d0b0101), u32(0x0d0b0107), u32(0x0d0b0709),
+        u32(0x0d0b0d01), u32(0x0d0d010b), u32(0x0d0d0901), u32(0x0d0f0303), u32(0x0d0f0307), u32(0x0f010101), u32(0x0f010109), u32(0x0f01010f),
+        u32(0x0f010501), u32(0x0f010505), u32(0x0f01070d), u32(0x0f010901), u32(0x0f010b09), u32(0x0f010d05), u32(0x0f030105), u32(0x0f030303),
+        u32(0x0f030509), u32(0x0f030907), u32(0x0f03090b), u32(0x0f050103), u32(0x0f050109), u32(0x0f050301), u32(0x0f05030d), u32(0x0f050503),
+        u32(0x0f050701), u32(0x0f050b03), u32(0x0f070105), u32(0x0f070705), u32(0x0f07070b), u32(0x0f070b07), u32(0x0f090103), u32(0x0f09010b),
+        u32(0x0f090307), u32(0x0f090501), u32(0x0f090b01), u32(0x0f0b0505), u32(0x0f0b0905), u32(0x0f0d0105), u32(0x0f0d0703), u32(0x0f0f0101)
+    ]
+    for i in 0:vals.len {
+        ffi.write_u32(dst, i * 4, vals[i])
+    }
+}
+
+pub unsafe fn dequant_iq3_s_block_raw(blk c_ptr, grid_p c_ptr, dst c_ptr) {
+    d := math.float16_to_f32(int(ffi.read_u16(blk, 0)))
+    for ib in 0:4 {
+        sc := int(ffi.read_u8(blk, 106 + ib))
+        db1 := d * f32(1 + 2 * (sc & 15))
+        db2 := d * f32(1 + 2 * ((sc >> 4) & 15))
+
+        qs_b1 := 2 + ib * 16
+        qh_b1 := int(ffi.read_u8(blk, 66 + ib * 2))
+        sg_b1 := 74 + ib * 8
+        out_b1 := ib * 64
+        for l in 0:4 {
+            idx1 := int(ffi.read_u8(blk, qs_b1 + 2 * l)) | ((qh_b1 << (8 - 2 * l)) & 256)
+            idx2 := int(ffi.read_u8(blk, qs_b1 + 2 * l + 1)) | ((qh_b1 << (7 - 2 * l)) & 256)
+            g1 := int(ffi.read_u32(grid_p, idx1 * 4))
+            g2 := int(ffi.read_u32(grid_p, idx2 * 4))
+            s := int(ffi.read_u8(blk, sg_b1 + l))
+            for j in 0:4 {
+                $v1 := db1 * f32((g1 >> (8 * j)) & 255)
+                if (s & (1 << j)) != 0 { v1 = -v1 }
+                ffi.write_f32(dst, (out_b1 + l * 8 + j) * 4, v1)
+                $v2 := db1 * f32((g2 >> (8 * j)) & 255)
+                if (s & (1 << (j + 4))) != 0 { v2 = -v2 }
+                ffi.write_f32(dst, (out_b1 + l * 8 + 4 + j) * 4, v2)
+            }
+        }
+
+        qs_b2 := qs_b1 + 8
+        qh_b2 := int(ffi.read_u8(blk, 66 + ib * 2 + 1))
+        sg_b2 := sg_b1 + 4
+        out_b2 := out_b1 + 32
+        for l in 0:4 {
+            idx1 := int(ffi.read_u8(blk, qs_b2 + 2 * l)) | ((qh_b2 << (8 - 2 * l)) & 256)
+            idx2 := int(ffi.read_u8(blk, qs_b2 + 2 * l + 1)) | ((qh_b2 << (7 - 2 * l)) & 256)
+            g1 := int(ffi.read_u32(grid_p, idx1 * 4))
+            g2 := int(ffi.read_u32(grid_p, idx2 * 4))
+            s := int(ffi.read_u8(blk, sg_b2 + l))
+            for j in 0:4 {
+                $v1 := db2 * f32((g1 >> (8 * j)) & 255)
+                if (s & (1 << j)) != 0 { v1 = -v1 }
+                ffi.write_f32(dst, (out_b2 + l * 8 + j) * 4, v1)
+                $v2 := db2 * f32((g2 >> (8 * j)) & 255)
+                if (s & (1 << (j + 4))) != 0 { v2 = -v2 }
+                ffi.write_f32(dst, (out_b2 + l * 8 + 4 + j) * 4, v2)
+            }
+        }
+    }
+}
+
+pub unsafe fn dot_iq3_s_f32_row_raw(wr c_ptr, x_row c_ptr, grid_p c_ptr, nb int) f32 {
+    $acc := f32(0)
+    for b in 0:nb {
+        blk := ffi.offset(wr, b * IQ3_S_BYTES)
+        d := math.float16_to_f32(int(ffi.read_u16(blk, 0)))
+        xb_base := b * 256
+        for ib in 0:4 {
+            sc := int(ffi.read_u8(blk, 106 + ib))
+            db1 := d * f32(1 + 2 * (sc & 15))
+            db2 := d * f32(1 + 2 * ((sc >> 4) & 15))
+
+            qs_b1 := 2 + ib * 16
+            qh_b1 := int(ffi.read_u8(blk, 66 + ib * 2))
+            sg_b1 := 74 + ib * 8
+            x_b1 := xb_base + ib * 64
+            $sum1 := f32(0)
+            for l in 0:4 {
+                idx1 := int(ffi.read_u8(blk, qs_b1 + 2 * l)) | ((qh_b1 << (8 - 2 * l)) & 256)
+                idx2 := int(ffi.read_u8(blk, qs_b1 + 2 * l + 1)) | ((qh_b1 << (7 - 2 * l)) & 256)
+                g1 := int(ffi.read_u32(grid_p, idx1 * 4))
+                g2 := int(ffi.read_u32(grid_p, idx2 * 4))
+                s := int(ffi.read_u8(blk, sg_b1 + l))
+                xl := x_b1 + l * 8
+                for j in 0:4 {
+                    $q1 := f32((g1 >> (8 * j)) & 255)
+                    if (s & (1 << j)) != 0 { q1 = -q1 }
+                    sum1 += q1 * ffi.read_f32(x_row, (xl + j) * 4)
+                    $q2 := f32((g2 >> (8 * j)) & 255)
+                    if (s & (1 << (j + 4))) != 0 { q2 = -q2 }
+                    sum1 += q2 * ffi.read_f32(x_row, (xl + 4 + j) * 4)
+                }
+            }
+
+            qs_b2 := qs_b1 + 8
+            qh_b2 := int(ffi.read_u8(blk, 66 + ib * 2 + 1))
+            sg_b2 := sg_b1 + 4
+            x_b2 := x_b1 + 32
+            $sum2 := f32(0)
+            for l in 0:4 {
+                idx1 := int(ffi.read_u8(blk, qs_b2 + 2 * l)) | ((qh_b2 << (8 - 2 * l)) & 256)
+                idx2 := int(ffi.read_u8(blk, qs_b2 + 2 * l + 1)) | ((qh_b2 << (7 - 2 * l)) & 256)
+                g1 := int(ffi.read_u32(grid_p, idx1 * 4))
+                g2 := int(ffi.read_u32(grid_p, idx2 * 4))
+                s := int(ffi.read_u8(blk, sg_b2 + l))
+                xl := x_b2 + l * 8
+                for j in 0:4 {
+                    $q1 := f32((g1 >> (8 * j)) & 255)
+                    if (s & (1 << j)) != 0 { q1 = -q1 }
+                    sum2 += q1 * ffi.read_f32(x_row, (xl + j) * 4)
+                    $q2 := f32((g2 >> (8 * j)) & 255)
+                    if (s & (1 << (j + 4))) != 0 { q2 = -q2 }
+                    sum2 += q2 * ffi.read_f32(x_row, (xl + 4 + j) * 4)
+                }
+            }
+            acc += sum1 * db1 + sum2 * db2
+        }
+    }
+    << acc
+}
+
+pub unsafe fn gemm_iq3s_f32_rows_raw(out_p c_ptr, w_p c_ptr, start int, x_p c_ptr, grid_p c_ptr,
+                                    r0 int, r1 int, total_rows int, m_cnt int, nb int) {
+    cols := nb * tensor.QK_K
+    row_bytes := nb * IQ3_S_BYTES
+    for r in r0:r1 {
+        wr := ffi.offset(w_p, start + r * row_bytes)
+        for mi in 0:m_cnt {
+            v := dot_iq3_s_f32_row_raw(wr, ffi.offset(x_p, mi * cols * 4), grid_p, nb)
+            ffi.write_f32(out_p, (mi * total_rows + r) * 4, v)
+        }
+    }
+}
+
+// ctx: 0=out_p, 8=w_p, 16=grid_p, 24=x_p, 40=nb, 48=start, 56=total_rows, 64=m_cnt, 80=step, 448=next_row
+pub fn worker_iq3s_f32_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        grid_p := ffi.read_ptr(ctx, 16)
+        x_p := ffi.read_ptr(ctx, 24)
+        nb := ffi.read_i64(ctx, 40)
+        start := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gemm_iq3s_f32_rows_raw(out_p, w_p, start, x_p, grid_p, r0, r1, total_rows, m_cnt, nb)
+        }
+    }
+}
+
+pub unsafe fn dot_bf16_f32_row_raw(wr c_ptr, x_row c_ptr, cols int) f32 {
+    $s0 := f32(0)
+    $s1 := f32(0)
+    $s2 := f32(0)
+    $s3 := f32(0)
+    c4 := cols / 4
+    for i in 0:c4 {
+        c := i * 4
+        bo := c * 2
+        fo := c * 4
+        w0 := f32(math.float32_from_bits(int(ffi.read_u16(wr, bo)) << 16))
+        w1 := f32(math.float32_from_bits(int(ffi.read_u16(wr, bo + 2)) << 16))
+        w2 := f32(math.float32_from_bits(int(ffi.read_u16(wr, bo + 4)) << 16))
+        w3 := f32(math.float32_from_bits(int(ffi.read_u16(wr, bo + 6)) << 16))
+        s0 += w0 * ffi.read_f32(x_row, fo)
+        s1 += w1 * ffi.read_f32(x_row, fo + 4)
+        s2 += w2 * ffi.read_f32(x_row, fo + 8)
+        s3 += w3 * ffi.read_f32(x_row, fo + 12)
+    }
+    $c := c4 * 4
+    while c < cols {
+        w := f32(math.float32_from_bits(int(ffi.read_u16(wr, c * 2)) << 16))
+        s0 += w * ffi.read_f32(x_row, c * 4)
+        c += 1
+    }
+    << (s0 + s1) + (s2 + s3)
+}
+
+pub unsafe fn gemm_bf16_f32_rows_raw(out_p c_ptr, w_p c_ptr, start int, x_p c_ptr,
+                                    r0 int, r1 int, total_rows int, m_cnt int, cols int) {
+    row_bytes := cols * 2
+    for r in r0:r1 {
+        wr := ffi.offset(w_p, start + r * row_bytes)
+        for mi in 0:m_cnt {
+            v := dot_bf16_f32_row_raw(wr, ffi.offset(x_p, mi * cols * 4), cols)
+            ffi.write_f32(out_p, (mi * total_rows + r) * 4, v)
+        }
+    }
+}
+
+// ctx: 0=out_p, 8=w_p, 24=x_p, 40=cols, 48=start, 56=total_rows, 64=m_cnt, 80=step, 448=next_row
+pub fn worker_bf16_f32_gemm_rows(ctx c_ptr, _w0 int, _w1 int) {
+    unsafe {
+        out_p := ffi.read_ptr(ctx, 0)
+        w_p := ffi.read_ptr(ctx, 8)
+        x_p := ffi.read_ptr(ctx, 24)
+        cols := ffi.read_i64(ctx, 40)
+        start := ffi.read_i64(ctx, 48)
+        total_rows := ffi.read_i64(ctx, 56)
+        m_cnt := ffi.read_i64(ctx, 64)
+        $step := ffi.read_i64(ctx, 80)
+        if step < 4 { step = 4 }
+        p_next := ffi.offset(ctx, 448)
+        while true {
+            r0 := atomic_add(p_next, step)
+            if r0 >= total_rows { <- }
+            $r1 := r0 + step
+            if r1 > total_rows { r1 = total_rows }
+            gemm_bf16_f32_rows_raw(out_p, w_p, start, x_p, r0, r1, total_rows, m_cnt, cols)
         }
     }
 }

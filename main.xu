@@ -41,6 +41,7 @@ const GGML_TYPE_Q3_K = 11
 const GGML_TYPE_Q4_K = 12
 const GGML_TYPE_Q5_K = 13
 const GGML_TYPE_Q6_K = 14
+const GGML_TYPE_IQ3_S = 21
 const GGML_TYPE_BF16 = 30
 const GGML_TYPE_F8_E4M3 = 43
 
@@ -54,6 +55,7 @@ const COMPACT_Q3_K = 11
 const COMPACT_Q4_K = 12
 const COMPACT_Q5_K = 13
 const COMPACT_Q6_K = 14
+const COMPACT_IQ3_S = 21
 
 const TEMPLATE_RAW = 0
 const TEMPLATE_CHATML = 1
@@ -110,6 +112,19 @@ struct ModelConfig {
     ssm_inner_size int
     ssm_state_size int
     ssm_time_step_rank int
+    is_gemma4 bool
+    n_kv_layers int
+    n_embd_per_layer int
+    attn_scale f32
+    has_v_norm bool
+    rope_dim_swa int
+    rope_theta_swa f64
+    layer_is_swa []bool
+    layer_head_dim []int
+    layer_n_kv_heads []int
+    layer_hidden_dim []int
+    layer_kv_source []int
+    layer_k_eq_v []bool
 }
 
 struct LoraPair {
@@ -249,6 +264,16 @@ struct Model {
     zeros []f32
     rope_cos []f32
     rope_sin []f32
+    rope_cos_swa []f32
+    rope_sin_swa []f32
+    rope_freqs_full []f32
+    ple_tok_embd_off int
+    ple_model_proj_off int
+    ple_proj_norm []f32
+    ple_inp_gate_off []int
+    ple_proj_off []int
+    ple_post_norm [][]f32
+    layer_output_scale []f32
     vocab []string
     vocab_map map[string]int
     bpe_merges map[string]int
@@ -357,6 +382,7 @@ struct ForwardRow {
     pos int
     kv_offset int
     table_offset int
+    token int
 }
 
 struct DecodeInput {
@@ -639,6 +665,37 @@ fn read_gguf_int(f &os.File, hdr $&string, vtype int, pos $&int) int {
     >> errors.new("unexpected gguf integer metadata type")
 }
 
+fn read_gguf_int_array(f &os.File, hdr $&string, vtype int, pos $&int) []int {
+    if vtype != 9 { >> errors.new("expected gguf array metadata") }
+    _ := ensure_hdr(f, hdr, *pos + 12) >>>
+    etype := read_u32_le(hdr, *pos)
+    cnt := read_u64_le(hdr, *pos + 4)
+    *pos = *pos + 12
+    $out := []int{}
+    if cnt > 0 { out.reserve(cnt) }
+    for _ in 0:cnt {
+        out.push(read_gguf_int(f, hdr, etype, pos) >>>)
+    }
+    << out
+}
+
+fn read_gguf_bool_array(f &os.File, hdr $&string, vtype int, pos $&int) []bool {
+    if vtype != 9 { >> errors.new("expected gguf bool array metadata") }
+    _ := ensure_hdr(f, hdr, *pos + 12) >>>
+    etype := read_u32_le(hdr, *pos)
+    cnt := read_u64_le(hdr, *pos + 4)
+    *pos = *pos + 12
+    if etype != 7 { >> errors.new("expected bool element type in gguf array") }
+    $out := []bool{}
+    if cnt > 0 { out.reserve(cnt) }
+    for _ in 0:cnt {
+        _ := ensure_hdr(f, hdr, *pos + 1) >>>
+        out.push(((*hdr)[*pos] & 255) != 0)
+        *pos = *pos + 1
+    }
+    << out
+}
+
 fn skip_gguf_val(f &os.File, hdr $&string, vtype int, pos $&int) int {
     if vtype == 0 || vtype == 1 || vtype == 7 {
         _ := ensure_hdr(f, hdr, *pos + 1) >>>
@@ -754,11 +811,31 @@ fn gguf_stream_f32_into(f &os.File, gm &GgufMap, data_base int, info &GgufTensor
         }
         << 0
     } else if info.gtype == GGML_TYPE_Q2_K || info.gtype == GGML_TYPE_Q3_K ||
-              info.gtype == GGML_TYPE_Q4_K || info.gtype == GGML_TYPE_Q5_K || info.gtype == GGML_TYPE_Q6_K {
+              info.gtype == GGML_TYPE_Q4_K || info.gtype == GGML_TYPE_Q5_K || info.gtype == GGML_TYPE_Q6_K ||
+              info.gtype == GGML_TYPE_IQ3_S {
         if expected % tensor.QK_K != 0 {
             >> errors.new("gguf length not a multiple of K-quant super-block: " + info.name)
         }
         blocks := expected / tensor.QK_K
+        if info.gtype == GGML_TYPE_IQ3_S {
+            length := checked_size_product(blocks, mt.IQ3_S_BYTES) >>>
+            chunk := gguf_read_slice_or_file(f, gm, start, length) >>>
+            off := out.len
+            out.resize_zero(off + expected)
+            if blocks > 0 {
+                unsafe {
+                    gp := ffi.calloc(512 * 4)
+                    mt.fill_iq3s_grid(gp)
+                    cp := ffi.str_ptr(&chunk)
+                    op := ffi.f32_mut_ptr(out)
+                    for b in 0:blocks {
+                        mt.dequant_iq3_s_block_raw(ffi.offset(cp, b * mt.IQ3_S_BYTES), gp, ffi.offset(op, (off + b * tensor.QK_K) * 4))
+                    }
+                    ffi.free(gp)
+                }
+            }
+            << 0
+        }
         if info.gtype == GGML_TYPE_Q2_K {
             length := checked_size_product(blocks, tensor.Q2_K_BYTES) >>>
             chunk := gguf_read_slice_or_file(f, gm, start, length) >>>
@@ -881,6 +958,9 @@ fn gguf_stream_quant_compact_at(f &os.File, gm &GgufMap, start int, tname &strin
     } else if gtype == GGML_TYPE_Q6_K {
         blk_bytes = tensor.Q6_K_BYTES
         kind = COMPACT_Q6_K
+    } else if gtype == GGML_TYPE_IQ3_S {
+        blk_bytes = mt.IQ3_S_BYTES
+        kind = COMPACT_IQ3_S
     } else if gtype == GGML_TYPE_Q4_1 {
         blk_elems = tensor.GGML_BLOCK_VALUES
         blk_bytes = tensor.Q4_1_BYTES
@@ -943,7 +1023,7 @@ fn gguf_stream_matrix_at(f &os.File, gm &GgufMap, start int, tname &string, gtyp
                          rows int, cols int, slice_elems int,
                          arena $&[]f32, compact $&CompactWeights) int {
     if gtype == GGML_TYPE_Q2_K || gtype == GGML_TYPE_Q3_K ||
-       gtype == GGML_TYPE_Q4_K || gtype == GGML_TYPE_Q5_K || gtype == GGML_TYPE_Q6_K ||
+       gtype == GGML_TYPE_Q4_K || gtype == GGML_TYPE_Q5_K || gtype == GGML_TYPE_Q6_K || gtype == GGML_TYPE_IQ3_S ||
        gtype == GGML_TYPE_Q4_1 || gtype == GGML_TYPE_Q5_0 || gtype == GGML_TYPE_Q5_1 || gtype == GGML_TYPE_Q8_0 {
         << gguf_stream_quant_compact_at(f, gm, start, tname, gtype, n_elems, rows, cols, slice_elems, compact) >>>
     }
@@ -1431,9 +1511,9 @@ fn append_tensor(data &string, base int, doc &json.Doc, root int, name string,
     << offset
 }
 
-fn build_rope_tables(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_scale f64,
-                     scaling_type string, orig_ctx int, beta_fast f64, beta_slow f64, attn_factor f64,
-                     rope_cos $&[]f32, rope_sin $&[]f32) {
+fn build_rope_tables_with_freqs(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_scale f64,
+                                scaling_type string, orig_ctx int, beta_fast f64, beta_slow f64, attn_factor f64,
+                                freq_factors &[]f32, rope_cos $&[]f32, rope_sin $&[]f32) {
     half := rope_dim / 2
     if max_seq_len * half > 0 {
         rope_cos.reserve(max_seq_len * half)
@@ -1468,18 +1548,34 @@ fn build_rope_tables(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_sc
     }
     for pos in 0:max_seq_len {
         for j in 0:half {
-            if use_yarn {
-                angle := f64(pos) * inv_freqs[j]
+            $ff := 1.0
+            if j < freq_factors.len { ff = f64(freq_factors[j]) }
+            if ff >= 1e20 || ff <= 0.0 {
+                if use_yarn {
+                    rope_cos.push(f32(mscale))
+                } else {
+                    rope_cos.push(f32(1.0))
+                }
+                rope_sin.push(f32(0.0))
+            } else if use_yarn {
+                angle := (f64(pos) * inv_freqs[j]) / ff
                 rope_cos.push(f32(math.cos(angle) * mscale))
                 rope_sin.push(f32(math.sin(angle) * mscale))
             } else {
                 freq := math.exp(-log_theta * (f64(2 * j) / f64(rope_dim)))
-                angle := (f64(pos) / scale) * freq
+                angle := ((f64(pos) / scale) * freq) / ff
                 rope_cos.push(f32(math.cos(angle)))
                 rope_sin.push(f32(math.sin(angle)))
             }
         }
     }
+}
+
+fn build_rope_tables(rope_dim int, max_seq_len int, rope_theta f64, rope_freq_scale f64,
+                     scaling_type string, orig_ctx int, beta_fast f64, beta_slow f64, attn_factor f64,
+                     rope_cos $&[]f32, rope_sin $&[]f32) {
+    empty_ff := []f32{}
+    build_rope_tables_with_freqs(rope_dim, max_seq_len, rope_theta, rope_freq_scale, scaling_type, orig_ctx, beta_fast, beta_slow, attn_factor, &empty_ff, rope_cos, rope_sin)
 }
 
 fn load_model_safetensors(data &string, ctx_limit int) Model {
@@ -1523,7 +1619,11 @@ fn load_model_safetensors(data &string, ctx_limit int) Model {
         embed_scale: f32(1.0),
         rms_eps: 0.00001, bos_token_id: -1, eos_token_id: 2, is_gpt2_tok: false,
         tok_model: "", arch: "", chat_template: "",
-        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
     }
 
     base := 8 + header_len
@@ -1589,6 +1689,10 @@ fn load_model_safetensors(data &string, ctx_limit int) Model {
         post_attn_norms: [][]f32{}, post_ffn_norms: [][]f32{},
         attn_norms: attn_norms, ffn_norms: ffn_norms, final_norm: final_norm,
         zeros: alloc_zeros(dim), rope_cos: rope_cos, rope_sin: rope_sin,
+        rope_cos_swa: []f32{}, rope_sin_swa: []f32{}, rope_freqs_full: []f32{},
+        ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
+        ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
+        layer_output_scale: []f32{},
         vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{}
     }
 }
@@ -1637,7 +1741,11 @@ fn load_model_safetensors_mmap(maps_in []mmap.Mapping, ctx_limit int) Model {
         embed_scale: f32(1.0),
         rms_eps: 0.00001, bos_token_id: -1, eos_token_id: 2, is_gpt2_tok: false,
         tok_model: "", arch: "", chat_template: "",
-        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
     }
 
     base := 8 + header_len
@@ -1704,6 +1812,10 @@ fn load_model_safetensors_mmap(maps_in []mmap.Mapping, ctx_limit int) Model {
         post_attn_norms: [][]f32{}, post_ffn_norms: [][]f32{},
         attn_norms: attn_norms, ffn_norms: ffn_norms, final_norm: final_norm,
         zeros: alloc_zeros(dim), rope_cos: rope_cos, rope_sin: rope_sin,
+        rope_cos_swa: []f32{}, rope_sin_swa: []f32{}, rope_freqs_full: []f32{},
+        ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
+        ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
+        layer_output_scale: []f32{},
         vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{}
     }
 }
@@ -1761,6 +1873,15 @@ fn load_model_gguf_header(f &os.File, ctx_limit int, cfg_out $&ModelConfig, voca
     $ssm_inner_size := 0
     $ssm_state_size := 0
     $ssm_time_step_rank := 0
+    $shared_kv_layers := 0
+    $n_embd_per_layer := 0
+    $attn_key_len_swa := 0
+    $attn_val_len_swa := 0
+    $rope_dim_swa := 0
+    $rope_theta_swa := 10000.0
+    $ffn_lens := []int{}
+    $kv_heads_arr := []int{}
+    $swa_pattern := []bool{}
 
     for _ in 0:kv_count {
         key := read_gguf_str(f, $&hdr, $&pos) >>>
@@ -1770,28 +1891,58 @@ fn load_model_gguf_header(f &os.File, ctx_limit int, cfg_out $&ModelConfig, voca
 
         if key == "general.architecture" && vtype == 8 {
             arch = read_gguf_str(f, $&hdr, $&pos) >>>
+        } else if gguf_ends_with(&key, ".embedding_length_per_layer_input") {
+            n_embd_per_layer = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".embedding_length") {
             dim = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".feed_forward_length") {
-            hidden_dim = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+            if vtype == 9 {
+                ffn_lens = read_gguf_int_array(f, $&hdr, vtype, $&pos) >>>
+                for fi in 0:ffn_lens.len {
+                    if ffn_lens[fi] > hidden_dim { hidden_dim = ffn_lens[fi] }
+                }
+            } else {
+                hidden_dim = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+            }
         } else if gguf_ends_with(&key, ".block_count") {
             n_layers = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".attention.head_count") {
             n_heads = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".attention.head_count_kv") {
-            n_kv_heads = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+            if vtype == 9 {
+                kv_heads_arr = read_gguf_int_array(f, $&hdr, vtype, $&pos) >>>
+                for ki in 0:kv_heads_arr.len {
+                    if kv_heads_arr[ki] > n_kv_heads { n_kv_heads = kv_heads_arr[ki] }
+                }
+            } else {
+                n_kv_heads = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+            }
         } else if gguf_ends_with(&key, ".attention.kv_lora_rank") {
             kv_lora_rank = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".attention.q_lora_rank") {
             q_lora_rank = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".attention.key_length_swa") {
+            attn_key_len_swa = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".attention.value_length_swa") {
+            attn_val_len_swa = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".attention.key_length") {
             attn_key_len = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".attention.value_length") {
             attn_val_len = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".attention.shared_kv_layers") {
+            shared_kv_layers = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".attention.sliding_window_pattern") && vtype == 9 {
+            swa_pattern = read_gguf_bool_array(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".context_length") {
             max_seq_len = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".rope.dimension_count_swa") {
+            rope_dim_swa = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
         } else if gguf_ends_with(&key, ".rope.dimension_count") {
             rope_dim = read_gguf_int(f, $&hdr, vtype, $&pos) >>>
+        } else if gguf_ends_with(&key, ".rope.freq_base_swa") && vtype == 6 {
+            _ := ensure_hdr(f, $&hdr, pos + 4) >>>
+            rope_theta_swa = f64(from_bits(read_u32_le(&hdr, pos)))
+            pos += 4
         } else if gguf_ends_with(&key, ".rope.interleaved") && vtype == 7 {
             _ := ensure_hdr(f, $&hdr, pos + 1) >>>
             rope_interleaved = (hdr[pos] & 255) != 0
@@ -2009,9 +2160,95 @@ fn load_model_gguf_header(f &os.File, ctx_limit int, cfg_out $&ModelConfig, voca
         if rope_dim <= 0 || rope_dim > head_dim || (rope_dim % 2) != 0 { rope_dim = head_dim }
         qk_rope_head_dim = rope_dim
     }
-    if !has_use_geglu && (arch == "gemma" || arch == "gemma2") { use_geglu = true }
+    is_gemma4 := arch == "gemma4"
+    if !has_use_geglu && (arch == "gemma" || arch == "gemma2" || is_gemma4) { use_geglu = true }
     $embed_scale := f32(1.0)
-    if arch == "gemma" || arch == "gemma2" { embed_scale = f32(math.sqrt(f64(dim))) }
+    if arch == "gemma" || arch == "gemma2" || is_gemma4 { embed_scale = f32(math.sqrt(f64(dim))) }
+    $n_kv_layers := n_layers
+    $attn_scale := f32(0.0)
+    $has_v_norm := false
+    $layer_is_swa := []bool{}
+    $layer_head_dim := []int{}
+    $layer_n_kv_heads := []int{}
+    $layer_hidden_dim := []int{}
+    $layer_kv_source := []int{}
+    $layer_k_eq_v := []bool{}
+    if is_gemma4 {
+        rope_interleaved = false
+        attn_scale = f32(1.0)
+        has_v_norm = true
+        if shared_kv_layers > 0 && shared_kv_layers < n_layers {
+            n_kv_layers = n_layers - shared_kv_layers
+        }
+        $hd_full := head_dim
+        if attn_key_len > 0 { hd_full = attn_key_len }
+        $hd_swa := hd_full
+        if attn_key_len_swa > 0 { hd_swa = attn_key_len_swa }
+        $max_hd := hd_full
+        if hd_swa > max_hd { max_hd = hd_swa }
+        $max_kvh := 0
+        $max_kvd := 0
+        $max_hid := 0
+        for l in 0:n_layers {
+            $is_swa_l := sliding_window > 0
+            if swa_pattern.len == n_layers { is_swa_l = swa_pattern[l] }
+            $hd_l := hd_full
+            if is_swa_l { hd_l = hd_swa }
+            $kvh_l := n_kv_heads
+            if kv_heads_arr.len == n_layers { kvh_l = kv_heads_arr[l] }
+            $hid_l := hidden_dim
+            if ffn_lens.len == n_layers { hid_l = ffn_lens[l] }
+            layer_is_swa.push(is_swa_l)
+            layer_head_dim.push(hd_l)
+            layer_n_kv_heads.push(kvh_l)
+            layer_hidden_dim.push(hid_l)
+            layer_k_eq_v.push(false)
+            if kvh_l > max_kvh { max_kvh = kvh_l }
+            kvd_l := kvh_l * hd_l
+            if kvd_l > max_kvd { max_kvd = kvd_l }
+            if hid_l > max_hid { max_hid = hid_l }
+        }
+        for l in 0:n_layers {
+            if l < n_kv_layers {
+                layer_kv_source.push(l)
+            } else {
+                $src_l := n_kv_layers - 1
+                $scan := n_kv_layers - 1
+                while scan >= 0 {
+                    if layer_is_swa[scan] == layer_is_swa[l] {
+                        src_l = scan
+                        <-
+                    }
+                    scan -= 1
+                }
+                layer_kv_source.push(src_l)
+            }
+        }
+        head_dim = max_hd
+        v_head_dim = max_hd
+        n_kv_heads = max_kvh
+        kv_dim = max_kvd
+        q_dim = n_heads * max_hd
+        hidden_dim = max_hid
+        if rope_dim <= 0 || rope_dim > hd_full || (rope_dim % 2) != 0 { rope_dim = hd_full }
+        if rope_dim_swa <= 0 || rope_dim_swa > hd_swa || (rope_dim_swa % 2) != 0 { rope_dim_swa = hd_swa }
+        if rope_theta_swa <= 0.0 { rope_theta_swa = 10000.0 }
+        qk_rope_head_dim = rope_dim
+    }
+    if ctx_limit == 0 && max_seq_len > 0 {
+        $kv_layers_eff := n_layers
+        if n_kv_layers > 0 && n_kv_layers < kv_layers_eff { kv_layers_eff = n_kv_layers }
+        bytes_per_tok := kv_layers_eff * kv_dim * 8
+        kv_budget := 512 * 1024 * 1024
+        if bytes_per_tok > 0 && max_seq_len > kv_budget / bytes_per_tok {
+            $clamped := ((kv_budget / bytes_per_tok) / KV_BLOCK_SIZE) * KV_BLOCK_SIZE
+            if clamped < 64 { clamped = 64 }
+            if clamped < max_seq_len {
+                max_seq_len = clamped
+                eprintln("warning: clamping default context length to " + str(max_seq_len) + " (512 MiB KV cap; pass --ctx N to override)")
+            }
+        }
+    }
     cfg_out.dim = dim
     cfg_out.hidden_dim = hidden_dim
     cfg_out.n_layers = n_layers
@@ -2060,6 +2297,19 @@ fn load_model_gguf_header(f &os.File, ctx_limit int, cfg_out $&ModelConfig, voca
     cfg_out.ssm_inner_size = ssm_inner_size
     cfg_out.ssm_state_size = ssm_state_size
     cfg_out.ssm_time_step_rank = ssm_time_step_rank
+    cfg_out.is_gemma4 = is_gemma4
+    cfg_out.n_kv_layers = n_kv_layers
+    cfg_out.n_embd_per_layer = n_embd_per_layer
+    cfg_out.attn_scale = attn_scale
+    cfg_out.has_v_norm = has_v_norm
+    cfg_out.rope_dim_swa = rope_dim_swa
+    cfg_out.rope_theta_swa = rope_theta_swa
+    cfg_out.layer_is_swa = ~layer_is_swa
+    cfg_out.layer_head_dim = ~layer_head_dim
+    cfg_out.layer_n_kv_heads = ~layer_n_kv_heads
+    cfg_out.layer_hidden_dim = ~layer_hidden_dim
+    cfg_out.layer_kv_source = ~layer_kv_source
+    cfg_out.layer_k_eq_v = ~layer_k_eq_v
     << data_base
 }
 
@@ -2110,6 +2360,7 @@ fn gguf_slice_byte_size(gtype int, rows int, cols int) int {
     if gtype == GGML_TYPE_Q4_K { << checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q4_K_BYTES) >>> }
     if gtype == GGML_TYPE_Q5_K { << checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q5_K_BYTES) >>> }
     if gtype == GGML_TYPE_Q6_K { << checked_size_product(rows, (cols / tensor.QK_K) * tensor.Q6_K_BYTES) >>> }
+    if gtype == GGML_TYPE_IQ3_S { << checked_size_product(rows, (cols / tensor.QK_K) * mt.IQ3_S_BYTES) >>> }
     if gtype == GGML_TYPE_F32 { << checked_size_product(rows * cols, 4) >>> }
     dtype := gguf_dense_dtype(gtype) >>>
     << checked_size_product(rows * cols, dtype.element_bytes()) >>>
@@ -2294,7 +2545,11 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
         embed_scale: f32(1.0),
         rms_eps: 0.00001, bos_token_id: -1, eos_token_id: 2, is_gpt2_tok: false,
         tok_model: "", arch: "", chat_template: "",
-        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
     }
     $vocab := []string{}
     $vocab_map := map[string]int{}
@@ -2339,7 +2594,7 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
     exp_count := cfg.expert_count
     exp_hidden := cfg.expert_hidden_dim
     sh_hidden := cfg.shared_expert_hidden_dim
-    $layers_p4 := use_p4 && (is_q4 || is_q8) && (dim % 4 == 0) && (cfg.q_dim % 4 == 0) && (kv_dim % 4 == 0) && (hidden_dim % 4 == 0)
+    $layers_p4 := use_p4 && !cfg.is_gemma4 && (is_q4 || is_q8) && (dim % 4 == 0) && (cfg.q_dim % 4 == 0) && (kv_dim % 4 == 0) && (hidden_dim % 4 == 0)
     if exp_count > 0 {
         layers_p4 = layers_p4 && (exp_hidden % 4 == 0) && (sh_hidden <= 0 || sh_hidden % 4 == 0)
     }
@@ -2438,6 +2693,31 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
     } else {
         embed_off = gguf_stream_matrix(f, gm, data_base, &tensors[emb_idx], vocab_size, dim, $&weights, $&compact) >>>
     }
+
+    $rope_freqs_full := []f32{}
+    rf_i := find_gguf_tensor(&tensors, "rope_freqs.weight")
+    if rf_i >= 0 {
+        rope_freqs_full = gguf_stream_f32_slice(f, gm, data_base, &tensors[rf_i], tensors[rf_i].n_elems) >>>
+    }
+    $ple_tok_embd_off := 0
+    $ple_model_proj_off := 0
+    $ple_proj_norm := []f32{}
+    if cfg.n_embd_per_layer > 0 {
+        ple_total := n_layers * cfg.n_embd_per_layer
+        pte_i := find_gguf_tensor(&tensors, "per_layer_token_embd.weight")
+        pmp_i := find_gguf_tensor(&tensors, "per_layer_model_proj.weight")
+        ppn_i := find_gguf_tensor(&tensors, "per_layer_proj_norm.weight")
+        if pte_i < 0 || pmp_i < 0 || ppn_i < 0 {
+            >> errors.new("missing gemma4 per-layer embedding tensors in gguf")
+        }
+        ple_tok_embd_off = gguf_stream_matrix(f, gm, data_base, &tensors[pte_i], vocab_size, ple_total, $&weights, $&compact) >>>
+        ple_model_proj_off = gguf_stream_matrix(f, gm, data_base, &tensors[pmp_i], ple_total, dim, $&weights, $&compact) >>>
+        ple_proj_norm = gguf_stream_f32_slice(f, gm, data_base, &tensors[ppn_i], cfg.n_embd_per_layer) >>>
+    }
+    $ple_inp_gate_off := []int{}
+    $ple_proj_off := []int{}
+    $ple_post_norm := [][]f32{}
+    $layer_output_scale := []f32{}
 
     $wq_off := []int{}
     $wk_off := []int{}
@@ -2649,12 +2929,30 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
         w2_i := find_gguf_tensor(&tensors, prefix + "ffn_down.weight")
         gi_i := find_gguf_tensor(&tensors, prefix + "ffn_gate_inp.weight")
         layer_moe := exp_count > 0 && gi_i >= 0
+        $hd_l := head_dim
+        $n_kvh_l := cfg.n_kv_heads
+        $q_dim_l := cfg.q_dim
+        if q_dim_l <= 0 { q_dim_l = dim }
+        $kv_dim_l := kv_dim
+        $hidden_l := hidden_dim
+        if cfg.is_gemma4 {
+            hd_l = cfg.layer_head_dim[l]
+            n_kvh_l = cfg.layer_n_kv_heads[l]
+            q_dim_l = cfg.n_heads * hd_l
+            kv_dim_l = n_kvh_l * hd_l
+            hidden_l = cfg.layer_hidden_dim[l]
+        }
+        has_kv_l := !cfg.is_gemma4 || l < cfg.n_kv_layers
         if an_i < 0 || fn_i < 0 || wo_i < 0 {
             >> errors.new("missing gguf norm/output tensor in layer " + str(l))
         }
         if is_mla {
             if kva_i < 0 || kvan_i < 0 || kvb_i < 0 || (wq_i < 0 && (qa_i < 0 || qan_i < 0 || qb_i < 0)) {
                 >> errors.new("missing gguf MLA attention tensor in layer " + str(l))
+            }
+        } else if cfg.is_gemma4 {
+            if wq_i < 0 || (has_kv_l && wk_i < 0) {
+                >> errors.new("missing gemma4 attention tensor in layer " + str(l))
             }
         } else if wq_i < 0 || wk_i < 0 || wv_i < 0 {
             >> errors.new("missing gguf attention tensor in layer " + str(l))
@@ -2670,32 +2968,51 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
         bq_i := find_gguf_tensor(&tensors, prefix + "attn_q.bias")
         bk_i := find_gguf_tensor(&tensors, prefix + "attn_k.bias")
         bv_i := find_gguf_tensor(&tensors, prefix + "attn_v.bias")
-        $q_dim := cfg.q_dim
-        if q_dim <= 0 { q_dim = dim }
         if bq_i >= 0 && bk_i >= 0 && bv_i >= 0 {
             if !has_qkv_bias {
                 has_qkv_bias = true
                 for _ in 0:l {
-                    bq.push(alloc_zeros(q_dim))
-                    bk.push(alloc_zeros(kv_dim))
-                    bv.push(alloc_zeros(kv_dim))
+                    bq.push(alloc_zeros(q_dim_l))
+                    bk.push(alloc_zeros(kv_dim_l))
+                    bv.push(alloc_zeros(kv_dim_l))
                 }
             }
-            qbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bq_i], q_dim) >>>
-            kbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bk_i], kv_dim) >>>
-            vbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bv_i], kv_dim) >>>
+            qbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bq_i], q_dim_l) >>>
+            kbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bk_i], kv_dim_l) >>>
+            vbv := gguf_stream_f32_slice(f, gm, data_base, &tensors[bv_i], kv_dim_l) >>>
             bq.push(qbv)
             bk.push(kbv)
             bv.push(vbv)
         } else if has_qkv_bias {
-            bq.push(alloc_zeros(q_dim))
-            bk.push(alloc_zeros(kv_dim))
-            bv.push(alloc_zeros(kv_dim))
+            bq.push(alloc_zeros(q_dim_l))
+            bk.push(alloc_zeros(kv_dim_l))
+            bv.push(alloc_zeros(kv_dim_l))
         }
 
         qn_i := find_gguf_tensor(&tensors, prefix + "attn_q_norm.weight")
         kn_i := find_gguf_tensor(&tensors, prefix + "attn_k_norm.weight")
-        if qn_i >= 0 && kn_i >= 0 {
+        if cfg.is_gemma4 {
+            if qn_i >= 0 {
+                if !has_qk_norm {
+                    has_qk_norm = true
+                    for _ in 0:l {
+                        q_norms.push([]f32{})
+                        k_norms.push([]f32{})
+                    }
+                }
+                qnv := gguf_stream_f32_slice(f, gm, data_base, &tensors[qn_i], hd_l) >>>
+                q_norms.push(qnv)
+                if has_kv_l && kn_i >= 0 {
+                    knv := gguf_stream_f32_slice(f, gm, data_base, &tensors[kn_i], hd_l) >>>
+                    k_norms.push(knv)
+                } else {
+                    k_norms.push([]f32{})
+                }
+            } else if has_qk_norm {
+                q_norms.push([]f32{})
+                k_norms.push([]f32{})
+            }
+        } else if qn_i >= 0 && kn_i >= 0 {
             if !has_qk_norm {
                 has_qk_norm = true
                 for _ in 0:l {
@@ -2779,10 +3096,20 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
             wv_off.push(0)
             wo_off.push(load_layer_matrix(f, gm, data_base, &tensors[wo_i], dim, cfg.n_heads * cfg.v_head_dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
         } else {
-            wq_off.push(load_layer_matrix(f, gm, data_base, &tensors[wq_i], cfg.q_dim, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
-            wk_off.push(load_layer_matrix(f, gm, data_base, &tensors[wk_i], kv_dim, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
-            wv_off.push(load_layer_matrix(f, gm, data_base, &tensors[wv_i], kv_dim, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
-            wo_off.push(load_layer_matrix(f, gm, data_base, &tensors[wo_i], dim, cfg.q_dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+            wq_off.push(load_layer_matrix(f, gm, data_base, &tensors[wq_i], q_dim_l, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+            if has_kv_l {
+                wk_off.push(load_layer_matrix(f, gm, data_base, &tensors[wk_i], kv_dim_l, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+                if wv_i >= 0 {
+                    wv_off.push(load_layer_matrix(f, gm, data_base, &tensors[wv_i], kv_dim_l, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+                } else {
+                    cfg.layer_k_eq_v[l] = true
+                    wv_off.push(0)
+                }
+            } else {
+                wk_off.push(0)
+                wv_off.push(0)
+            }
+            wo_off.push(load_layer_matrix(f, gm, data_base, &tensors[wo_i], dim, q_dim_l, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
         }
         if layer_moe {
             w1_off.push(0)
@@ -2849,9 +3176,9 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
                 moe_sh_gate_inp_off.push(0)
             }
         } else {
-            w1_off.push(load_layer_matrix(f, gm, data_base, &tensors[w1_i], hidden_dim, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
-            w3_off.push(load_layer_matrix(f, gm, data_base, &tensors[w3_i], hidden_dim, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
-            w2_off.push(load_layer_matrix(f, gm, data_base, &tensors[w2_i], dim, hidden_dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+            w1_off.push(load_layer_matrix(f, gm, data_base, &tensors[w1_i], hidden_l, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+            w3_off.push(load_layer_matrix(f, gm, data_base, &tensors[w3_i], hidden_l, dim, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
+            w2_off.push(load_layer_matrix(f, gm, data_base, &tensors[w2_i], dim, hidden_l, is_q4, is_q8, layers_p4, $&q4_qs, $&q4_scales, $&q4_p4k4_qs, $&q4_p4k4_scales, $&q4_p4k4_cur, $&q8_qs, $&q8_scales, $&q8_p4k4_qs, $&q8_p4k4_scales, $&q8_p4k4_cur, $&weights, $&compact) >>>)
             if is_moe {
                 moe_layer.push(false)
                 moe_gate_inp_off.push(0)
@@ -2865,6 +3192,26 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
                 moe_sh_w3_off.push(0)
                 moe_has_sh_gate.push(false)
                 moe_sh_gate_inp_off.push(0)
+            }
+        }
+        if cfg.n_embd_per_layer > 0 {
+            ig_i := find_gguf_tensor(&tensors, prefix + "inp_gate.weight")
+            pr_i := find_gguf_tensor(&tensors, prefix + "proj.weight")
+            pn_i := find_gguf_tensor(&tensors, prefix + "post_norm.weight")
+            if ig_i < 0 || pr_i < 0 || pn_i < 0 {
+                >> errors.new("missing gemma4 per-layer tensor in layer " + str(l))
+            }
+            ple_inp_gate_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[ig_i], cfg.n_embd_per_layer, dim, $&weights, $&compact) >>>)
+            ple_proj_off.push(gguf_stream_matrix(f, gm, data_base, &tensors[pr_i], dim, cfg.n_embd_per_layer, $&weights, $&compact) >>>)
+            ple_post_norm.push(gguf_stream_f32_slice(f, gm, data_base, &tensors[pn_i], dim) >>>)
+        }
+        if cfg.is_gemma4 {
+            los_i := find_gguf_tensor(&tensors, prefix + "layer_output_scale.weight")
+            if los_i >= 0 {
+                los := gguf_stream_f32_slice(f, gm, data_base, &tensors[los_i], 1) >>>
+                layer_output_scale.push(los[0])
+            } else {
+                layer_output_scale.push(f32(1.0))
             }
         }
     }
@@ -2894,13 +3241,20 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
 
     $rope_cos := []f32{}
     $rope_sin := []f32{}
-    build_rope_tables(cfg.rope_dim, cfg.max_seq_len, cfg.rope_theta, cfg.rope_freq_scale, cfg.rope_scaling_type, cfg.rope_yarn_orig_ctx, cfg.rope_yarn_beta_fast, cfg.rope_yarn_beta_slow, cfg.rope_yarn_attn_factor, $&rope_cos, $&rope_sin)
+    build_rope_tables_with_freqs(cfg.rope_dim, cfg.max_seq_len, cfg.rope_theta, cfg.rope_freq_scale, cfg.rope_scaling_type, cfg.rope_yarn_orig_ctx, cfg.rope_yarn_beta_fast, cfg.rope_yarn_beta_slow, cfg.rope_yarn_attn_factor, &rope_freqs_full, $&rope_cos, $&rope_sin)
+    $rope_cos_swa := []f32{}
+    $rope_sin_swa := []f32{}
+    if cfg.is_gemma4 {
+        empty_ff := []f32{}
+        build_rope_tables_with_freqs(cfg.rope_dim_swa, cfg.max_seq_len, cfg.rope_theta_swa, cfg.rope_freq_scale, "", 0, 32.0, 1.0, 0.0, &empty_ff, $&rope_cos_swa, $&rope_sin_swa)
+    }
 
     $eos_ids := []int{}
     push_unique_id($&eos_ids, cfg.eos_token_id)
     push_unique_id($&eos_ids, vocab_map.get_or("<|im_end|>", -1))
     push_unique_id($&eos_ids, vocab_map.get_or("<|eot_id|>", -1))
     push_unique_id($&eos_ids, vocab_map.get_or("<end_of_turn>", -1))
+    push_unique_id($&eos_ids, vocab_map.get_or("<turn|>", -1))
     tmpl_kind := detect_chat_template_kind(&cfg, &vocab_map)
     lora_nl := cfg.n_layers
 
@@ -2933,6 +3287,10 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
         post_attn_norms: post_attn_norms, post_ffn_norms: post_ffn_norms,
         attn_norms: attn_norms, ffn_norms: ffn_norms, final_norm: final_norm,
         zeros: alloc_zeros(dim), rope_cos: rope_cos, rope_sin: rope_sin,
+        rope_cos_swa: rope_cos_swa, rope_sin_swa: rope_sin_swa, rope_freqs_full: rope_freqs_full,
+        ple_tok_embd_off: ple_tok_embd_off, ple_model_proj_off: ple_model_proj_off, ple_proj_norm: ple_proj_norm,
+        ple_inp_gate_off: ple_inp_gate_off, ple_proj_off: ple_proj_off, ple_post_norm: ple_post_norm,
+        layer_output_scale: layer_output_scale,
         vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges
     }
 }
@@ -3520,7 +3878,11 @@ fn load_model_hf_dir(dir &string, cfg_text &string, ctx_limit int) Model {
         kv_lora_rank: 0, q_lora_rank: 0, qk_nope_head_dim: 0, qk_rope_head_dim: head_dim, v_head_dim: head_dim, q_dim: dim,
         embed_scale: embed_scale, rms_eps: rms_eps, bos_token_id: bos_id, eos_token_id: eos_id,
         is_gpt2_tok: false, tok_model: "", arch: arch, chat_template: "",
-        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
     }
     $vocab := []string{}
     $vocab_map := map[string]int{}
@@ -3566,6 +3928,10 @@ fn load_model_hf_dir(dir &string, cfg_text &string, ctx_limit int) Model {
         post_attn_norms: post_attn_norms, post_ffn_norms: post_ffn_norms,
         attn_norms: attn_norms, ffn_norms: ffn_norms, final_norm: final_norm,
         zeros: alloc_zeros(dim), rope_cos: rope_cos, rope_sin: rope_sin,
+        rope_cos_swa: []f32{}, rope_sin_swa: []f32{}, rope_freqs_full: []f32{},
+        ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
+        ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
+        layer_output_scale: []f32{},
         vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges
     }
 }
@@ -3614,7 +3980,9 @@ fn new_paged_kv_cache(cfg &ModelConfig, max_slots int, dtype tensor.DType) Paged
     blocks_per_seq := 1 + (cfg.max_seq_len - 1) / KV_BLOCK_SIZE
     num_blocks := checked_size_product(max_slots, blocks_per_seq) >>>
     layer_stride := checked_size_product(KV_BLOCK_SIZE, cfg.kv_dim) >>>
-    block_stride := checked_size_product(cfg.n_layers, layer_stride) >>>
+    $kv_layers := cfg.n_layers
+    if cfg.n_kv_layers > 0 && cfg.n_kv_layers < kv_layers { kv_layers = cfg.n_kv_layers }
+    block_stride := checked_size_product(kv_layers, layer_stride) >>>
     pool_elems := checked_size_product(num_blocks, block_stride) >>>
     width := dtype.element_bytes()
     storage_bytes := checked_size_product(pool_elems, 2 * width) >>>
@@ -3789,23 +4157,46 @@ fn kv_restore_ssm_slot(kv $&PagedKvCache, slot int, snap &SsmSlotSnapshot) {
     }
 }
 
-fn load_embed_raw_row(m &Model, token int, dst $&[]f32, dst_off int) int {
-    dim := m.cfg.dim
-    if m.embed_off < 0 {
-        index := -1 - m.embed_off
+fn load_compact_matrix_row(m &Model, mat_off int, row int, cols int, dst $&[]f32, dst_off int) int {
+    if mat_off < 0 {
+        index := -1 - mat_off
         kind := m.compact_weights.kinds[index]
-        if kind == COMPACT_Q2_K || kind == COMPACT_Q3_K || kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K {
-            if dim % tensor.QK_K != 0 { >> errors.new("K-quant embedding dim must be divisible by 256") }
+        if kind == COMPACT_IQ3_S {
+            if cols <= 0 || cols % tensor.QK_K != 0 { >> errors.new("IQ3_S row cols must be divisible by 256") }
             start := m.compact_weights.raw_starts[index]
-            nb := dim / tensor.QK_K
+            nb := cols / tensor.QK_K
+            row_bytes := nb * mt.IQ3_S_BYTES
+            row_start := start + row * row_bytes
+            unsafe {
+                $gp := m.mt.iq3s_grid
+                $alloced := false
+                if ffi.is_null(gp) {
+                    gp = ffi.calloc(512 * 4)
+                    mt.fill_iq3s_grid(gp)
+                    alloced = true
+                }
+                base_p := compact_base_ptr(&m.compact_weights, index)
+                row_p := ffi.offset(base_p, row_start)
+                dst_p := ffi.f32_mut_ptr(dst)
+                for b in 0:nb {
+                    mt.dequant_iq3_s_block_raw(ffi.offset(row_p, b * mt.IQ3_S_BYTES), gp, ffi.offset(dst_p, (dst_off + b * tensor.QK_K) * 4))
+                }
+                if alloced { ffi.free(gp) }
+            }
+            << 0
+        }
+        if kind == COMPACT_Q2_K || kind == COMPACT_Q3_K || kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K {
+            if cols % tensor.QK_K != 0 { >> errors.new("K-quant embedding dim must be divisible by 256") }
+            start := m.compact_weights.raw_starts[index]
+            nb := cols / tensor.QK_K
             $blk_bytes := tensor.Q4_K_BYTES
             if kind == COMPACT_Q2_K { blk_bytes = tensor.Q2_K_BYTES }
             else if kind == COMPACT_Q3_K { blk_bytes = tensor.Q3_K_BYTES }
             else if kind == COMPACT_Q5_K { blk_bytes = tensor.Q5_K_BYTES }
             else if kind == COMPACT_Q6_K { blk_bytes = tensor.Q6_K_BYTES }
-            row_start := start + token * nb * blk_bytes
+            row_start := start + row * nb * blk_bytes
             $tmp := []f32{}
-            tmp.reserve(dim)
+            tmp.reserve(cols)
             if m.compact_weights.raw_map_idx[index] >= 0 {
                 row_s := compact_slice_str(&m.compact_weights, index, row_start, nb * blk_bytes) >>>
                 for b in 0:nb {
@@ -3848,20 +4239,20 @@ fn load_embed_raw_row(m &Model, token int, dst $&[]f32, dst_off int) int {
                     }
                 }
             }
-            for i in 0:dim { dst[dst_off + i] = tmp[i] }
+            for i in 0:cols { dst[dst_off + i] = tmp[i] }
             << 0
         }
         if kind == COMPACT_Q4_1 || kind == COMPACT_Q5_0 || kind == COMPACT_Q5_1 || kind == COMPACT_Q8_0 {
-            if dim % tensor.GGML_BLOCK_VALUES != 0 { >> errors.new("quantized embedding dim must be divisible by 32") }
+            if cols % tensor.GGML_BLOCK_VALUES != 0 { >> errors.new("quantized embedding dim must be divisible by 32") }
             start := m.compact_weights.raw_starts[index]
-            nb := dim / tensor.GGML_BLOCK_VALUES
+            nb := cols / tensor.GGML_BLOCK_VALUES
             $blk_bytes := tensor.Q5_0_BYTES
             if kind == COMPACT_Q4_1 { blk_bytes = tensor.Q4_1_BYTES }
             else if kind == COMPACT_Q5_1 { blk_bytes = tensor.Q5_1_BYTES }
             else if kind == COMPACT_Q8_0 { blk_bytes = tensor.Q8_0_BYTES }
-            row_start := start + token * nb * blk_bytes
+            row_start := start + row * nb * blk_bytes
             $tmp := []f32{}
-            tmp.reserve(dim)
+            tmp.reserve(cols)
             if m.compact_weights.raw_map_idx[index] >= 0 {
                 row_s := compact_slice_str(&m.compact_weights, index, row_start, nb * blk_bytes) >>>
                 for b in 0:nb {
@@ -3898,22 +4289,34 @@ fn load_embed_raw_row(m &Model, token int, dst $&[]f32, dst_off int) int {
                     }
                 }
             }
-            for i in 0:dim { dst[dst_off + i] = tmp[i] }
+            for i in 0:cols { dst[dst_off + i] = tmp[i] }
             << 0
         }
         view := &m.compact_weights.views[index]
         if m.compact_weights.raw_map_idx[index] >= 0 {
             eb := view.dtype().element_bytes()
-            row_bytes := dim * eb
-            off := m.compact_weights.raw_starts[index] + token * row_bytes
+            row_bytes := cols * eb
+            off := m.compact_weights.raw_starts[index] + row * row_bytes
             row_s := compact_slice_str(&m.compact_weights, index, off, row_bytes) >>>
-            rshape := [dim]
+            rshape := [cols]
             rview := tensor.contiguous_view(view.dtype(), &rshape, 0, row_bytes) >>>
-            _ := rview.copy_f32(&row_s, 0, dim, dst, dst_off) >>>
+            _ := rview.copy_f32(&row_s, 0, cols, dst, dst_off) >>>
         } else {
-            _ := view.copy_f32(&m.compact_weights.data, token * dim, dim, dst, dst_off) >>>
+            _ := view.copy_f32(&m.compact_weights.data, row * cols, cols, dst, dst_off) >>>
         }
         << 0
+    }
+    base := mat_off + row * cols
+    for i in 0:cols {
+        dst[dst_off + i] = m.weights[base + i]
+    }
+    << 0
+}
+
+fn load_embed_raw_row(m &Model, token int, dst $&[]f32, dst_off int) int {
+    dim := m.cfg.dim
+    if m.embed_off < 0 {
+        << load_compact_matrix_row(m, m.embed_off, token, dim, dst, dst_off) >>>
     }
     if m.embed_p4 {
         nb := dim / 32
@@ -4371,6 +4774,12 @@ fn matmat_q4_0_p4k4_q8_0(out $&[]f32, qs_p &[]u8, ws_p &[]u16, p4_blk_off int,
 }
 
 // Decode one compact weight row at a time across the batch via #tensor zero-copy row dots.
+fn is_compact_bf16(weights &CompactWeights, index int) bool {
+    if weights.kinds[index] != COMPACT_DENSE { << false }
+    dt := weights.views[index].dtype()
+    << dt.element_bytes() == 2 && dt.encode_bits(f32(1.0)) == 0x3f80
+}
+
 fn matmat_compact(weights &CompactWeights, mt_s &mt.MtScratch, index int, out $&[]f32, x &[]f32,
                   batch int, rows int, cols int, use_q8k_act bool) int {
     << matmat_compact_ex(weights, mt_s, index, out, x, batch, rows, cols, use_q8k_act, false) >>>
@@ -4380,6 +4789,32 @@ fn matmat_compact_ex(weights &CompactWeights, mt_s &mt.MtScratch, index int, out
                      batch int, rows int, cols int, use_q8k_act bool, reuse_q8k bool) int {
     kind := weights.kinds[index]
     is_mapped := weights.raw_map_idx[index] >= 0
+    if kind == COMPACT_IQ3_S {
+        if cols <= 0 || cols % tensor.QK_K != 0 {
+            >> errors.new("IQ3_S columns must be divisible by 256")
+        }
+        start := weights.raw_starts[index]
+        nb := cols / tensor.QK_K
+        row_bytes := nb * mt.IQ3_S_BYTES
+        if rows * row_bytes > weights.raw_byte_lens[index] {
+            >> errors.new("compact IQ3_S matrix out of bounds")
+        }
+        unsafe {
+            $gp := mt_s.iq3s_grid
+            $alloced := false
+            if ffi.is_null(gp) {
+                gp = ffi.calloc(512 * 4)
+                mt.fill_iq3s_grid(gp)
+                alloced = true
+            }
+            w_p := compact_base_ptr(weights, index)
+            out_p := ffi.f32_mut_ptr(out)
+            x_p := ffi.f32_ptr(x)
+            mt.gemm_iq3s_f32_rows_raw(out_p, w_p, start, x_p, gp, 0, rows, rows, batch, nb)
+            if alloced { ffi.free(gp) }
+        }
+        << 0
+    }
     if kind == COMPACT_Q2_K || kind == COMPACT_Q3_K || kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K {
         if cols <= 0 || cols % tensor.QK_K != 0 {
             >> errors.new("K-quant columns must be divisible by 256")
@@ -4563,6 +4998,16 @@ fn matmat_compact_ex(weights &CompactWeights, mt_s &mt.MtScratch, index int, out
         }
         << 0
     }
+    if is_compact_bf16(weights, index) && batch > 0 && rows * cols * 2 <= weights.raw_byte_lens[index] {
+        start := weights.raw_starts[index]
+        unsafe {
+            w_p := compact_base_ptr(weights, index)
+            out_p := ffi.f32_mut_ptr(out)
+            x_p := ffi.f32_ptr(x)
+            mt.gemm_bf16_f32_rows_raw(out_p, w_p, start, x_p, 0, rows, rows, batch, cols)
+        }
+        << 0
+    }
     view := &weights.views[index]
     $row := alloc_zeros(cols)
     if is_mapped {
@@ -4741,6 +5186,73 @@ fn parallel_compact_kquant(m &Model, idx int, out $&[]f32, x &[]f32,
     << 0
 }
 
+fn parallel_compact_iq3s(m &Model, idx int, out $&[]f32, x &[]f32, batch int, rows int, cols int) int {
+    if cols <= 0 || cols % tensor.QK_K != 0 {
+        >> errors.new("IQ3_S columns must be divisible by 256")
+    }
+    start := m.compact_weights.raw_starts[idx]
+    nb := cols / tensor.QK_K
+    if rows * nb * mt.IQ3_S_BYTES > m.compact_weights.raw_byte_lens[idx] {
+        >> errors.new("compact IQ3_S matrix out of bounds")
+    }
+    unsafe {
+        $gp := m.mt.iq3s_grid
+        $alloced := false
+        if ffi.is_null(gp) {
+            gp = ffi.calloc(512 * 4)
+            mt.fill_iq3s_grid(gp)
+            alloced = true
+        }
+        ctx := m.pool.scratch()
+        out_base := ffi.f32_mut_ptr(out)
+        w_base := compact_base_ptr(&m.compact_weights, idx)
+        x_base := ffi.f32_ptr(x)
+        $base_step := 64
+        if batch >= 4 { base_step = 32 }
+        step := choose_row_step(rows, m.n_threads, base_step)
+        ffi.write_ptr(ctx, 0, out_base)
+        ffi.write_ptr(ctx, 8, w_base)
+        ffi.write_ptr(ctx, 16, gp)
+        ffi.write_ptr(ctx, 24, x_base)
+        ffi.write_i64(ctx, 40, nb)
+        ffi.write_i64(ctx, 48, start)
+        ffi.write_i64(ctx, 56, rows)
+        ffi.write_i64(ctx, 64, batch)
+        ffi.write_i64(ctx, 80, step)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_iq3s_f32_gemm_rows))
+        if alloced { ffi.free(gp) }
+    }
+    << 0
+}
+
+fn parallel_compact_bf16(m &Model, idx int, out $&[]f32, x &[]f32, batch int, rows int, cols int) int {
+    start := m.compact_weights.raw_starts[idx]
+    if rows * cols * 2 > m.compact_weights.raw_byte_lens[idx] {
+        >> errors.new("compact BF16 matrix out of bounds")
+    }
+    unsafe {
+        ctx := m.pool.scratch()
+        out_base := ffi.f32_mut_ptr(out)
+        w_base := compact_base_ptr(&m.compact_weights, idx)
+        x_base := ffi.f32_ptr(x)
+        $base_step := 64
+        if batch >= 4 { base_step = 32 }
+        step := choose_row_step(rows, m.n_threads, base_step)
+        ffi.write_ptr(ctx, 0, out_base)
+        ffi.write_ptr(ctx, 8, w_base)
+        ffi.write_ptr(ctx, 24, x_base)
+        ffi.write_i64(ctx, 40, cols)
+        ffi.write_i64(ctx, 48, start)
+        ffi.write_i64(ctx, 56, rows)
+        ffi.write_i64(ctx, 64, batch)
+        ffi.write_i64(ctx, 80, step)
+        atomic_store(ffi.offset(ctx, 448), 0)
+        m.pool.parallel_for_raw(m.n_threads, 1, ctx, c_callback(mt.worker_bf16_f32_gemm_rows))
+    }
+    << 0
+}
+
 fn matvec_dispatch(m &Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_act bool,
                    out $&[]f32, x &[]f32, xq &[]i8, xs &[]f32,
                    off int, rows int, cols int) int {
@@ -4754,7 +5266,11 @@ fn matvec_dispatch_ex(m &Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_ac
         if off < 0 {
             idx := -1 - off
             kind := m.compact_weights.kinds[idx]
-            if m.use_q8k_act && (kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K) {
+            if kind == COMPACT_IQ3_S {
+                << parallel_compact_iq3s(m, idx, out, x, 1, rows, cols) >>>
+            } else if is_compact_bf16(&m.compact_weights, idx) {
+                << parallel_compact_bf16(m, idx, out, x, 1, rows, cols) >>>
+            } else if m.use_q8k_act && (kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K) {
                 << parallel_compact_kquant(m, idx, out, x, 1, rows, cols, reuse_q8k) >>>
             }
         } else if use_q8 && use_q8_act && use_p4 && cols % 32 == 0 {
@@ -4849,7 +5365,11 @@ fn matmat_dispatch_ex(m &Model, use_q4 bool, use_q8 bool, use_p4 bool, use_q8_ac
         if off < 0 {
             idx := -1 - off
             kind := m.compact_weights.kinds[idx]
-            if m.use_q8k_act && (kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K) {
+            if kind == COMPACT_IQ3_S {
+                << parallel_compact_iq3s(m, idx, out, x, m_cnt, rows, cols) >>>
+            } else if is_compact_bf16(&m.compact_weights, idx) {
+                << parallel_compact_bf16(m, idx, out, x, m_cnt, rows, cols) >>>
+            } else if m.use_q8k_act && (kind == COMPACT_Q4_K || kind == COMPACT_Q5_K || kind == COMPACT_Q6_K) {
                 << parallel_compact_kquant(m, idx, out, x, m_cnt, rows, cols, reuse_q8k) >>>
             }
         } else if use_q8 && use_q8_act && use_p4 && cols % 32 == 0 {
@@ -5515,7 +6035,7 @@ fn attention_dispatch_decode(m &Model, kv &PagedKvCache, q &[]f32, xb $&[]f32,
                              bt_slot_off int, pos int, layer_off int, q_dim int,
                              head_dim int, inv_sqrt_d f32) bool {
     cfg := &m.cfg
-    if m.n_threads <= 1 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
+    if m.n_threads <= 1 || cfg.is_gemma4 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
        cfg.sliding_window != 0 || cfg.attn_logit_softcap > 0.0 ||
        head_dim <= 0 || head_dim % 4 != 0 || m.is_mla ||
        ffi.is_null(m.mt.attn_scores) || cfg.n_heads > m.mt.attn_scores_heads ||
@@ -5553,7 +6073,7 @@ fn attention_dispatch_rows(m &Model, kv &PagedKvCache, q &[]f32, xb $&[]f32,
                            rows &[]ForwardRow, output_start int, output_count int,
                            q_row_stride int, layer_off int, head_dim int, inv_sqrt_d f32) bool {
     cfg := &m.cfg
-    if m.n_threads <= 1 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
+    if m.n_threads <= 1 || cfg.is_gemma4 || cfg.n_heads < m.n_threads || kv.storage_width != 4 ||
        cfg.sliding_window != 0 || cfg.attn_logit_softcap > 0.0 ||
        head_dim <= 0 || head_dim % 4 != 0 || m.is_mla ||
        output_count <= 0 || output_count > 32 ||
@@ -5924,6 +6444,71 @@ fn forward_mamba_row(m &Model, kv $&PagedKvCache, l int, slot int,
     << 0
 }
 
+fn apply_head_rmsnorm_unit(vec $&[]f32, vec_base int, n_heads int, head_dim int, eps f64) {
+    for h in 0:n_heads {
+        off := vec_base + h * head_dim
+        $sum := f32(0)
+        for j in 0:head_dim {
+            v := vec[off + j]
+            sum += v * v
+        }
+        inv := f32(1.0 / math.sqrt(f64(sum) / f64(head_dim) + eps))
+        for j in 0:head_dim {
+            vec[off + j] = vec[off + j] * inv
+        }
+    }
+}
+
+fn rmsnorm_slice_inplace(vec $&[]f32, off int, n int, weight &[]f32, eps f64) {
+    $sum := f32(0)
+    for j in 0:n {
+        v := vec[off + j]
+        sum += v * v
+    }
+    inv := f32(1.0 / math.sqrt(f64(sum) / f64(n) + eps))
+    for j in 0:n {
+        vec[off + j] = (vec[off + j] * inv) * weight[j]
+    }
+}
+
+fn compute_gemma4_ple_batch(m &Model, tokens &[]int, x &[]f32, m_cnt int) []f32 {
+    d_ple := m.cfg.n_embd_per_layer
+    n_layers := m.cfg.n_layers
+    ple_total := n_layers * d_ple
+    dim := m.cfg.dim
+    if d_ple <= 0 || m_cnt <= 0 { << []f32{} }
+    $proj := alloc_zeros(m_cnt * ple_total)
+    $tok_ple := alloc_zeros(ple_total)
+    _ := matmat_dispatch(m, false, false, false, false, $&proj, x, &[]i8{}, &[]f32{}, m.ple_model_proj_off, m_cnt, ple_total, dim) >>> (_) { << proj }
+    inv_sqrt_dim := f32(1.0 / math.sqrt(f64(dim)))
+    sqrt_d_ple := f32(math.sqrt(f64(d_ple)))
+    inv_sqrt_2 := f32(0.7071067811865476)
+    for t in 0:m_cnt {
+        t_base := t * ple_total
+        for i in 0:ple_total {
+            proj[t_base + i] = proj[t_base + i] * inv_sqrt_dim
+        }
+        tok := tokens[t]
+        if tok >= 0 {
+            _ := load_compact_matrix_row(m, m.ple_tok_embd_off, tok, ple_total, $&tok_ple, 0) >>> (_) { << proj }
+            for i in 0:ple_total {
+                tok_ple[i] = tok_ple[i] * sqrt_d_ple
+            }
+        } else {
+            for i in 0:ple_total { tok_ple[i] = f32(0) }
+        }
+        for l in 0:n_layers {
+            lo := t_base + l * d_ple
+            rmsnorm_slice_inplace($&proj, lo, d_ple, &m.ple_proj_norm, m.cfg.rms_eps)
+            t_off := l * d_ple
+            for j in 0:d_ple {
+                proj[lo + j] = (proj[lo + j] + tok_ple[t_off + j]) * inv_sqrt_2
+            }
+        }
+    }
+    << proj
+}
+
 fn forward_token_hidden(m &Model, kv $&PagedKvCache,
                         x $&[]f32, xb $&[]f32, xb2 $&[]f32,
                         q $&[]f32, k $&[]f32, v $&[]f32,
@@ -5957,6 +6542,11 @@ fn forward_token_hidden(m &Model, kv $&PagedKvCache,
     bt_slot_off := slot * kv.blocks_per_seq
 
     _ := load_embed_row(m, token, x, 0) >>>
+    $ple_buf := []f32{}
+    if cfg.n_embd_per_layer > 0 {
+        ple_tok := [token]
+        ple_buf = compute_gemma4_ple_batch(m, &ple_tok, x, 1)
+    }
     inv_sqrt_d := f32(1.0 / math.sqrt(f64(scale_d)))
     $start_l := 0
     if m.metal.active {
@@ -5964,12 +6554,16 @@ fn forward_token_hidden(m &Model, kv $&PagedKvCache,
         rslot := [slot]
         if m.metal.n_gpu_layers == cfg.n_layers {
             unsafe {
-                _ := m.metal.forward_rows_hidden(&rpos, &rslot, 0, 1, ffi.f32_ptr(x), ffi.f32_mut_ptr(xb), true) >>>
+                $ple_p := ffi.null()
+                if ple_buf.len > 0 { ple_p = ffi.f32_ptr(&ple_buf) }
+                _ := m.metal.forward_rows_hidden(&rpos, &rslot, 0, 1, ffi.f32_ptr(x), ple_p, ffi.f32_mut_ptr(xb), true) >>>
             }
             << 0
         }
         unsafe {
-            _ := m.metal.forward_rows_hidden(&rpos, &rslot, 0, 1, ffi.f32_ptr(x), ffi.f32_mut_ptr(x), false) >>>
+            $ple_p := ffi.null()
+            if ple_buf.len > 0 { ple_p = ffi.f32_ptr(&ple_buf) }
+            _ := m.metal.forward_rows_hidden(&rpos, &rslot, 0, 1, ffi.f32_ptr(x), ple_p, ffi.f32_mut_ptr(x), false) >>>
         }
         start_l = m.metal.n_gpu_layers
     }
@@ -5984,53 +6578,111 @@ fn forward_token_hidden(m &Model, kv $&PagedKvCache,
             ->
         }
 
+        $is_swa_l := cfg.sliding_window > 0
+        $hd_l := head_dim
+        $n_kvh_l := cfg.n_kv_heads
+        $q_dim_l := q_dim
+        $kv_dim_l := kv_dim
+        $wo_cols_l := wo_cols
+        $hidden_l := hidden
+        $kv_mul_l := kv_mul
+        $has_kv_l := true
+        $kv_src_l := l
+        $k_eq_v_l := false
+        $sw_l := cfg.sliding_window
+        $inv_scale_l := inv_sqrt_d
+        if cfg.attn_scale > f32(0) { inv_scale_l = cfg.attn_scale }
+        $rd_l := cfg.rope_dim
+        $rope_cos_l := &m.rope_cos
+        $rope_sin_l := &m.rope_sin
+        if cfg.is_gemma4 {
+            is_swa_l = cfg.layer_is_swa[l]
+            hd_l = cfg.layer_head_dim[l]
+            n_kvh_l = cfg.layer_n_kv_heads[l]
+            q_dim_l = n_heads * hd_l
+            kv_dim_l = n_kvh_l * hd_l
+            wo_cols_l = q_dim_l
+            hidden_l = cfg.layer_hidden_dim[l]
+            kv_mul_l = n_heads / n_kvh_l
+            has_kv_l = l < cfg.n_kv_layers
+            kv_src_l = cfg.layer_kv_source[l]
+            k_eq_v_l = cfg.layer_k_eq_v[l]
+            if is_swa_l {
+                sw_l = cfg.sliding_window
+                rd_l = cfg.rope_dim_swa
+                rope_cos_l = &m.rope_cos_swa
+                rope_sin_l = &m.rope_sin_swa
+            } else {
+                sw_l = 0
+                rd_l = cfg.rope_dim
+            }
+        }
+        rope_off_l := pos * (rd_l / 2)
+
         if m.is_mla {
             _ := forward_mla_qkv_row(m, l, xb, 0, q, 0, k, 0, v, 0, pos, true, use_q8_act, xq, xs) >>>
         } else {
             if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, dim) }
             wq_k := m.use_q8k_act && is_compact_kquant(m, m.wq_off[l])
             wv_reuse := wq_k || (m.use_q8k_act && is_compact_kquant(m, m.wk_off[l]))
-            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], q_dim, dim, false) >>>
-            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, k, xb, xq, xs, m.wk_off[l], kv_dim, dim, wq_k) >>>
-            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, v, xb, xq, xs, m.wv_off[l], kv_dim, dim, wv_reuse) >>>
+            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], q_dim_l, dim, false) >>>
+            if has_kv_l {
+                _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, k, xb, xq, xs, m.wk_off[l], kv_dim_l, dim, wq_k) >>>
+                if k_eq_v_l {
+                    for i in 0:kv_dim_l { v[i] = k[i] }
+                } else {
+                    _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, v, xb, xq, xs, m.wv_off[l], kv_dim_l, dim, wv_reuse) >>>
+                }
+            }
             if m.lora.active {
-                apply_lora_rows(q, xb, 0, 0, 1, q_dim, dim, &m.lora.q[l])
-                apply_lora_rows(k, xb, 0, 0, 1, kv_dim, dim, &m.lora.k[l])
-                apply_lora_rows(v, xb, 0, 0, 1, kv_dim, dim, &m.lora.v[l])
+                apply_lora_rows(q, xb, 0, 0, 1, q_dim_l, dim, &m.lora.q[l])
+                if has_kv_l {
+                    apply_lora_rows(k, xb, 0, 0, 1, kv_dim_l, dim, &m.lora.k[l])
+                    if !k_eq_v_l { apply_lora_rows(v, xb, 0, 0, 1, kv_dim_l, dim, &m.lora.v[l]) }
+                }
             }
             if m.has_qkv_bias {
-                vadd_inplace(q, &m.bq[l], q_dim)
-                vadd_inplace(k, &m.bk[l], kv_dim)
-                vadd_inplace(v, &m.bv[l], kv_dim)
+                vadd_inplace(q, &m.bq[l], q_dim_l)
+                if has_kv_l {
+                    vadd_inplace(k, &m.bk[l], kv_dim_l)
+                    vadd_inplace(v, &m.bv[l], kv_dim_l)
+                }
             }
             if m.has_qk_norm {
-                apply_head_rmsnorm(q, 0, n_heads, head_dim, &m.q_norms[l], eps)
-                apply_head_rmsnorm(k, 0, cfg.n_kv_heads, head_dim, &m.k_norms[l], eps)
+                if m.q_norms[l].len > 0 { apply_head_rmsnorm(q, 0, n_heads, hd_l, &m.q_norms[l], eps) }
+                if has_kv_l && m.k_norms[l].len > 0 { apply_head_rmsnorm(k, 0, n_kvh_l, hd_l, &m.k_norms[l], eps) }
+            }
+            if cfg.has_v_norm && has_kv_l {
+                apply_head_rmsnorm_unit(v, 0, n_kvh_l, hd_l, eps)
             }
 
-            apply_rope_offset(q, 0, n_heads, head_dim, cfg.rope_dim, cfg.rope_interleaved, pos, cfg.rope_theta, cfg.rope_freq_scale, &m.rope_cos, &m.rope_sin, rope_off)
-            apply_rope_offset(k, 0, cfg.n_kv_heads, head_dim, cfg.rope_dim, cfg.rope_interleaved, pos, cfg.rope_theta, cfg.rope_freq_scale, &m.rope_cos, &m.rope_sin, rope_off)
+            apply_rope_offset(q, 0, n_heads, hd_l, rd_l, cfg.rope_interleaved, pos, cfg.rope_theta, cfg.rope_freq_scale, rope_cos_l, rope_sin_l, rope_off_l)
+            if has_kv_l {
+                apply_rope_offset(k, 0, n_kvh_l, hd_l, rd_l, cfg.rope_interleaved, pos, cfg.rope_theta, cfg.rope_freq_scale, rope_cos_l, rope_sin_l, rope_off_l)
+            }
         }
 
-        kv_write_off := pb_base + l * kv.layer_stride
-        kv_write(kv, kv_write_off, k, v, 0, kv_dim)
+        if has_kv_l {
+            kv_write_off := pb_base + kv_src_l * kv.layer_stride
+            kv_write(kv, kv_write_off, k, v, 0, kv_dim_l)
+        }
 
-        layer_off := l * kv.layer_stride
+        layer_off := kv_src_l * kv.layer_stride
         t0_pb := kv.block_tables[bt_slot_off]
-        if !attention_dispatch_decode(m, kv, q, xb, bt_slot_off, pos, layer_off, q_dim, head_dim, inv_sqrt_d) {
+        if !attention_dispatch_decode(m, kv, q, xb, bt_slot_off, pos, layer_off, q_dim_l, hd_l, inv_scale_l) {
             for h in 0:n_heads {
-                q_off := h * head_dim
-                kv_head_off := (h / kv_mul) * head_dim
-                attention_head(kv, q, xb, hb, q_off, kv_head_off, bt_slot_off, layer_off, t0_pb, pos, head_dim, inv_sqrt_d, cfg.sliding_window, cfg.attn_logit_softcap)
+                q_off := h * hd_l
+                kv_head_off := (h / kv_mul_l) * hd_l
+                attention_head(kv, q, xb, hb, q_off, kv_head_off, bt_slot_off, layer_off, t0_pb, pos, hd_l, inv_scale_l, sw_l, cfg.attn_logit_softcap)
             }
         }
         if m.is_mla {
-            compact_mla_attn_rows(xb, 1, n_heads, head_dim, cfg.v_head_dim)
+            compact_mla_attn_rows(xb, 1, n_heads, hd_l, cfg.v_head_dim)
         }
 
-        if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, wo_cols) }
-        _ := matvec_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, xb, xq, xs, m.wo_off[l], dim, wo_cols) >>>
-        if m.lora.active { apply_lora_rows(xb2, xb, 0, 0, 1, dim, wo_cols, &m.lora.o[l]) }
+        if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, wo_cols_l) }
+        _ := matvec_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, xb, xq, xs, m.wo_off[l], dim, wo_cols_l) >>>
+        if m.lora.active { apply_lora_rows(xb2, xb, 0, 0, 1, dim, wo_cols_l, &m.lora.o[l]) }
         if m.has_post_norms {
             rmsnorm_add_fused(dim, xb2, &m.zeros, &m.post_attn_norms[l], xb, eps)
             for i in 0:dim { xb2[i] = xb[i] }
@@ -6043,22 +6695,44 @@ fn forward_token_hidden(m &Model, kv $&PagedKvCache,
         } else {
             if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, dim) }
             w1_k := m.use_q8k_act && is_compact_kquant(m, m.w1_off[l])
-            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb, xb, xq, xs, m.w1_off[l], hidden, dim, false) >>>
-            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb2, xb, xq, xs, m.w3_off[l], hidden, dim, w1_k) >>>
+            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb, xb, xq, xs, m.w1_off[l], hidden_l, dim, false) >>>
+            _ := matvec_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb2, xb, xq, xs, m.w3_off[l], hidden_l, dim, w1_k) >>>
             if m.lora.active {
-                apply_lora_rows(hb, xb, 0, 0, 1, hidden, dim, &m.lora.w1[l])
-                apply_lora_rows(hb2, xb, 0, 0, 1, hidden, dim, &m.lora.w3[l])
+                apply_lora_rows(hb, xb, 0, 0, 1, hidden_l, dim, &m.lora.w1[l])
+                apply_lora_rows(hb2, xb, 0, 0, 1, hidden_l, dim, &m.lora.w3[l])
             }
-            apply_ffn_activation_mt(m, hb, hb2, hidden, cfg.use_geglu)
-            if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(hb, xq, xs, hidden) }
-            _ := matvec_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, hb, xq, xs, m.w2_off[l], dim, hidden) >>>
-            if m.lora.active { apply_lora_rows(xb2, hb, 0, 0, 1, dim, hidden, &m.lora.w2[l]) }
+            apply_ffn_activation_mt(m, hb, hb2, hidden_l, cfg.use_geglu)
+            if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(hb, xq, xs, hidden_l) }
+            _ := matvec_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, hb, xq, xs, m.w2_off[l], dim, hidden_l) >>>
+            if m.lora.active { apply_lora_rows(xb2, hb, 0, 0, 1, dim, hidden_l, &m.lora.w2[l]) }
         }
         if m.has_post_norms {
             rmsnorm_add_fused(dim, xb2, &m.zeros, &m.post_ffn_norms[l], xb, eps)
             for i in 0:dim { xb2[i] = xb[i] }
         }
-        if l + 1 < cfg.n_layers {
+        if cfg.is_gemma4 {
+            vadd_inplace(x, xb2, dim)
+            if cfg.n_embd_per_layer > 0 {
+                d_ple := cfg.n_embd_per_layer
+                $g_ple := alloc_zeros(d_ple)
+                $g_act := alloc_zeros(d_ple)
+                $ple_l := alloc_zeros(d_ple)
+                p_off := l * d_ple
+                for j in 0:d_ple { ple_l[j] = ple_buf[p_off + j] }
+                _ := matvec_dispatch(m, false, false, false, false, $&g_ple, x, xq, xs, m.ple_inp_gate_off[l], d_ple, dim) >>>
+                tensor.geglu_f32($&g_act, &g_ple, &ple_l, d_ple)
+                _ := matvec_dispatch(m, false, false, false, false, xb2, &g_act, xq, xs, m.ple_proj_off[l], dim, d_ple) >>>
+                rmsnorm_add_fused(dim, xb2, &m.zeros, &m.ple_post_norm[l], xb, eps)
+                vadd_inplace(x, xb, dim)
+            }
+            if m.layer_output_scale.len > l && m.layer_output_scale[l] != f32(1.0) {
+                sc := m.layer_output_scale[l]
+                for i in 0:dim { x[i] = x[i] * sc }
+            }
+            if l + 1 == cfg.n_layers {
+                for i in 0:dim { xb2[i] = f32(0) }
+            }
+        } else if l + 1 < cfg.n_layers {
             vadd_inplace(x, xb2, dim)
         }
     }
@@ -6130,7 +6804,8 @@ fn prepare_forward_row(kv $&PagedKvCache, slot int, pos int) ForwardRow {
         slot: slot,
         pos: pos,
         kv_offset: block * kv.block_stride + (pos % KV_BLOCK_SIZE) * kv.kv_dim,
-        table_offset: slot * kv.blocks_per_seq
+        table_offset: slot * kv.blocks_per_seq,
+        token: -1
     }
 }
 
@@ -6179,6 +6854,13 @@ fn forward_rows(m &Model, kv $&PagedKvCache, rows &[]ForwardRow, m_cnt int,
     }
     inv_sqrt_d := f32(1.0 / math.sqrt(f64(scale_d)))
     one_f32 := f32(1.0)
+    $ple_buf := []f32{}
+    if cfg.n_embd_per_layer > 0 && m_cnt > 0 {
+        $row_toks := []int{}
+        row_toks.reserve(m_cnt)
+        for ti in 0:m_cnt { row_toks.push(rows[ti].token) }
+        ple_buf = compute_gemma4_ple_batch(m, &row_toks, x, m_cnt)
+    }
     $start_l := 0
     if m.metal.active && m_cnt > 0 {
         $rpos := []int{}
@@ -6195,8 +6877,12 @@ fn forward_rows(m &Model, kv $&PagedKvCache, rows &[]ForwardRow, m_cnt int,
             if ccnt > 64 { ccnt = 64 }
             unsafe {
                 xp := ffi.offset(ffi.f32_ptr(x), coff * dim * 4)
+                $ple_p := ffi.null()
+                if ple_buf.len > 0 {
+                    ple_p = ffi.offset(ffi.f32_ptr(&ple_buf), coff * cfg.n_layers * cfg.n_embd_per_layer * 4)
+                }
                 xmp := ffi.offset(ffi.f32_mut_ptr(x), coff * dim * 4)
-                _ := m.metal.forward_rows_hidden(&rpos, &rslot, coff, ccnt, xp, xmp, false) >>>
+                _ := m.metal.forward_rows_hidden(&rpos, &rslot, coff, ccnt, xp, ple_p, xmp, false) >>>
             }
             coff += ccnt
         }
@@ -6238,52 +6924,112 @@ fn forward_rows(m &Model, kv $&PagedKvCache, rows &[]ForwardRow, m_cnt int,
             }
             ->
         }
-        layer_off := l * kv.layer_stride
+        $is_swa_l := cfg.sliding_window > 0
+        $hd_l := head_dim
+        $n_kvh_l := cfg.n_kv_heads
+        $q_dim_l := q_dim
+        $kv_dim_l := kv_dim
+        $wo_cols_l := wo_cols
+        $hidden_l := hidden
+        $kv_mul_l := kv_mul
+        $has_kv_l := true
+        $kv_src_l := l
+        $k_eq_v_l := false
+        $sw_l := cfg.sliding_window
+        $inv_scale_l := inv_sqrt_d
+        if cfg.attn_scale > f32(0) { inv_scale_l = cfg.attn_scale }
+        $rd_l := cfg.rope_dim
+        $rope_cos_l := &m.rope_cos
+        $rope_sin_l := &m.rope_sin
+        $q_row_stride_l := q_row_stride
+        if cfg.is_gemma4 {
+            is_swa_l = cfg.layer_is_swa[l]
+            hd_l = cfg.layer_head_dim[l]
+            n_kvh_l = cfg.layer_n_kv_heads[l]
+            q_dim_l = n_heads * hd_l
+            kv_dim_l = n_kvh_l * hd_l
+            wo_cols_l = q_dim_l
+            q_row_stride_l = q_dim_l
+            hidden_l = cfg.layer_hidden_dim[l]
+            kv_mul_l = n_heads / n_kvh_l
+            has_kv_l = l < cfg.n_kv_layers
+            kv_src_l = cfg.layer_kv_source[l]
+            k_eq_v_l = cfg.layer_k_eq_v[l]
+            if is_swa_l {
+                sw_l = cfg.sliding_window
+                rd_l = cfg.rope_dim_swa
+                rope_cos_l = &m.rope_cos_swa
+                rope_sin_l = &m.rope_sin_swa
+            } else {
+                sw_l = 0
+                rd_l = cfg.rope_dim
+            }
+        }
+        half_l := rd_l / 2
+        if cfg.is_gemma4 && !has_kv_l && final_layer && final_count == 0 { <- }
+        layer_off := kv_src_l * kv.layer_stride
         if m.is_mla {
             for t in 0:m_cnt {
-                _ := forward_mla_qkv_row(m, l, xb, t * dim, q, t * q_row_stride, k, t * kv_dim, v, t * kv_dim, rows[t].pos, all_queries, use_q8_act, xq, xs) >>>
+                _ := forward_mla_qkv_row(m, l, xb, t * dim, q, t * q_row_stride_l, k, t * kv_dim_l, v, t * kv_dim_l, rows[t].pos, all_queries, use_q8_act, xq, xs) >>>
                 kv_woff := rows[t].kv_offset + layer_off
-                kv_write(kv, kv_woff, k, v, t * kv_dim, kv_dim)
+                kv_write(kv, kv_woff, k, v, t * kv_dim_l, kv_dim_l)
             }
         } else {
             if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, m_cnt * dim) }
             wk_reuse := all_queries && m.use_q8k_act && is_compact_kquant(m, m.wq_off[l])
             wv_reuse := wk_reuse || (m.use_q8k_act && is_compact_kquant(m, m.wk_off[l]))
             if all_queries {
-                _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], m_cnt, q_dim, dim, false) >>>
+                _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], m_cnt, q_dim_l, dim, false) >>>
             }
-            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, k, xb, xq, xs, m.wk_off[l], m_cnt, kv_dim, dim, wk_reuse) >>>
-            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, v, xb, xq, xs, m.wv_off[l], m_cnt, kv_dim, dim, wv_reuse) >>>
+            if has_kv_l {
+                _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, k, xb, xq, xs, m.wk_off[l], m_cnt, kv_dim_l, dim, wk_reuse) >>>
+                if k_eq_v_l {
+                    for i in 0:(m_cnt * kv_dim_l) { v[i] = k[i] }
+                } else {
+                    _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, v, xb, xq, xs, m.wv_off[l], m_cnt, kv_dim_l, dim, wv_reuse) >>>
+                }
+            }
             if m.lora.active {
-                if all_queries { apply_lora_rows(q, xb, 0, 0, m_cnt, q_dim, dim, &m.lora.q[l]) }
-                apply_lora_rows(k, xb, 0, 0, m_cnt, kv_dim, dim, &m.lora.k[l])
-                apply_lora_rows(v, xb, 0, 0, m_cnt, kv_dim, dim, &m.lora.v[l])
+                if all_queries { apply_lora_rows(q, xb, 0, 0, m_cnt, q_dim_l, dim, &m.lora.q[l]) }
+                if has_kv_l {
+                    apply_lora_rows(k, xb, 0, 0, m_cnt, kv_dim_l, dim, &m.lora.k[l])
+                    if !k_eq_v_l { apply_lora_rows(v, xb, 0, 0, m_cnt, kv_dim_l, dim, &m.lora.v[l]) }
+                }
             }
 
             for t in 0:m_cnt {
-                q_base := t * q_dim
-                kv_base := t * kv_dim
+                q_base := t * q_dim_l
+                kv_base := t * kv_dim_l
                 if m.has_qkv_bias {
                     if all_queries {
-                        axpy_offset(q, q_base, &m.bq[l], 0, one_f32, q_dim)
+                        axpy_offset(q, q_base, &m.bq[l], 0, one_f32, q_dim_l)
                     }
-                    axpy_offset(k, kv_base, &m.bk[l], 0, one_f32, kv_dim)
-                    axpy_offset(v, kv_base, &m.bv[l], 0, one_f32, kv_dim)
+                    if has_kv_l {
+                        axpy_offset(k, kv_base, &m.bk[l], 0, one_f32, kv_dim_l)
+                        axpy_offset(v, kv_base, &m.bv[l], 0, one_f32, kv_dim_l)
+                    }
                 }
                 if m.has_qk_norm {
-                    if all_queries {
-                        apply_head_rmsnorm(q, q_base, n_heads, head_dim, &m.q_norms[l], cfg.rms_eps)
+                    if all_queries && m.q_norms[l].len > 0 {
+                        apply_head_rmsnorm(q, q_base, n_heads, hd_l, &m.q_norms[l], cfg.rms_eps)
                     }
-                    apply_head_rmsnorm(k, kv_base, cfg.n_kv_heads, head_dim, &m.k_norms[l], cfg.rms_eps)
+                    if has_kv_l && m.k_norms[l].len > 0 {
+                        apply_head_rmsnorm(k, kv_base, n_kvh_l, hd_l, &m.k_norms[l], cfg.rms_eps)
+                    }
+                }
+                if cfg.has_v_norm && has_kv_l {
+                    apply_head_rmsnorm_unit(v, kv_base, n_kvh_l, hd_l, cfg.rms_eps)
                 }
                 pos_t := rows[t].pos
-                rope_off := pos_t * half
+                rope_off := pos_t * half_l
                 if all_queries {
-                    apply_rope_offset(q, q_base, n_heads, head_dim, cfg.rope_dim, cfg.rope_interleaved, pos_t, cfg.rope_theta, cfg.rope_freq_scale, &m.rope_cos, &m.rope_sin, rope_off)
+                    apply_rope_offset(q, q_base, n_heads, hd_l, rd_l, cfg.rope_interleaved, pos_t, cfg.rope_theta, cfg.rope_freq_scale, rope_cos_l, rope_sin_l, rope_off)
                 }
-                apply_rope_offset(k, kv_base, cfg.n_kv_heads, head_dim, cfg.rope_dim, cfg.rope_interleaved, pos_t, cfg.rope_theta, cfg.rope_freq_scale, &m.rope_cos, &m.rope_sin, rope_off)
-                kv_woff := rows[t].kv_offset + layer_off
-                kv_write(kv, kv_woff, k, v, kv_base, kv_dim)
+                if has_kv_l {
+                    apply_rope_offset(k, kv_base, n_kvh_l, hd_l, rd_l, cfg.rope_interleaved, pos_t, cfg.rope_theta, cfg.rope_freq_scale, rope_cos_l, rope_sin_l, rope_off)
+                    kv_woff := rows[t].kv_offset + layer_off
+                    kv_write(kv, kv_woff, k, v, kv_base, kv_dim_l)
+                }
             }
         }
 
@@ -6309,42 +7055,42 @@ fn forward_rows(m &Model, kv $&PagedKvCache, rows &[]ForwardRow, m_cnt int,
                 _ := forward_mla_compute_q_row(m, l, &x_last, q, 0, rows[output_start].pos, use_q8_act, xq, xs) >>>
             } else {
                 if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, dim) }
-                _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], 1, q_dim, dim) >>>
-                if m.lora.active { apply_lora_rows(q, xb, 0, 0, 1, q_dim, dim, &m.lora.q[l]) }
+                _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, q, xb, xq, xs, m.wq_off[l], 1, q_dim_l, dim) >>>
+                if m.lora.active { apply_lora_rows(q, xb, 0, 0, 1, q_dim_l, dim, &m.lora.q[l]) }
                 if m.has_qkv_bias {
-                    axpy_offset(q, 0, &m.bq[l], 0, one_f32, q_dim)
+                    axpy_offset(q, 0, &m.bq[l], 0, one_f32, q_dim_l)
                 }
-                if m.has_qk_norm {
-                    apply_head_rmsnorm(q, 0, n_heads, head_dim, &m.q_norms[l], cfg.rms_eps)
+                if m.has_qk_norm && m.q_norms[l].len > 0 {
+                    apply_head_rmsnorm(q, 0, n_heads, hd_l, &m.q_norms[l], cfg.rms_eps)
                 }
                 pos_out := rows[output_start].pos
-                rope_off := pos_out * half
-                apply_rope_offset(q, 0, n_heads, head_dim, cfg.rope_dim, cfg.rope_interleaved, pos_out, cfg.rope_theta, cfg.rope_freq_scale, &m.rope_cos, &m.rope_sin, rope_off)
+                rope_off := pos_out * half_l
+                apply_rope_offset(q, 0, n_heads, hd_l, rd_l, cfg.rope_interleaved, pos_out, cfg.rope_theta, cfg.rope_freq_scale, rope_cos_l, rope_sin_l, rope_off)
             }
         }
 
-        if !attention_dispatch_rows(m, kv, q, xb, rows, output_start, output_count, q_row_stride, layer_off, head_dim, inv_sqrt_d) {
+        if !attention_dispatch_rows(m, kv, q, xb, rows, output_start, output_count, q_row_stride_l, layer_off, hd_l, inv_scale_l) {
             for t in 0:output_count {
                 row_index := output_start + t
                 row := &rows[row_index]
                 bt_slot_off := row.table_offset
                 t0_pb := kv.block_tables[bt_slot_off]
                 pos_t := row.pos
-                tok_q_base := t * q_row_stride
+                tok_q_base := t * q_row_stride_l
                 for h in 0:n_heads {
-                    q_off := tok_q_base + h * head_dim
-                    kv_head_off := (h / kv_mul) * head_dim
-                    attention_head(kv, q, xb, hb, q_off, kv_head_off, bt_slot_off, layer_off, t0_pb, pos_t, head_dim, inv_sqrt_d, cfg.sliding_window, cfg.attn_logit_softcap)
+                    q_off := tok_q_base + h * hd_l
+                    kv_head_off := (h / kv_mul_l) * hd_l
+                    attention_head(kv, q, xb, hb, q_off, kv_head_off, bt_slot_off, layer_off, t0_pb, pos_t, hd_l, inv_scale_l, sw_l, cfg.attn_logit_softcap)
                 }
             }
         }
         if m.is_mla {
-            compact_mla_attn_rows(xb, output_count, n_heads, head_dim, cfg.v_head_dim)
+            compact_mla_attn_rows(xb, output_count, n_heads, hd_l, cfg.v_head_dim)
         }
 
-        if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, output_count * wo_cols) }
-        _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, xb, xq, xs, m.wo_off[l], output_count, dim, wo_cols) >>>
-        if m.lora.active { apply_lora_rows(xb2, xb, 0, 0, output_count, dim, wo_cols, &m.lora.o[l]) }
+        if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, output_count * wo_cols_l) }
+        _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, xb, xq, xs, m.wo_off[l], output_count, dim, wo_cols_l) >>>
+        if m.lora.active { apply_lora_rows(xb2, xb, 0, 0, output_count, dim, wo_cols_l, &m.lora.o[l]) }
         if m.has_post_norms {
             rmsnorm_forward_rows(m, output_count, xb2, &m.post_attn_norms[l], xb, q, hb, decoding)
             for i in 0:(output_count * dim) { xb2[i] = xb[i] }
@@ -6359,23 +7105,48 @@ fn forward_rows(m &Model, kv $&PagedKvCache, rows &[]ForwardRow, m_cnt int,
         } else {
             if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(xb, xq, xs, output_count * dim) }
             w3_reuse := m.use_q8k_act && is_compact_kquant(m, m.w1_off[l])
-            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb, xb, xq, xs, m.w1_off[l], output_count, hidden, dim, false) >>>
-            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb2, xb, xq, xs, m.w3_off[l], output_count, hidden, dim, w3_reuse) >>>
+            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb, xb, xq, xs, m.w1_off[l], output_count, hidden_l, dim, false) >>>
+            _ := matmat_dispatch_ex(m, use_q4, use_q8, m.layers_p4, use_q8_act, hb2, xb, xq, xs, m.w3_off[l], output_count, hidden_l, dim, w3_reuse) >>>
             if m.lora.active {
-                apply_lora_rows(hb, xb, 0, 0, output_count, hidden, dim, &m.lora.w1[l])
-                apply_lora_rows(hb2, xb, 0, 0, output_count, hidden, dim, &m.lora.w3[l])
+                apply_lora_rows(hb, xb, 0, 0, output_count, hidden_l, dim, &m.lora.w1[l])
+                apply_lora_rows(hb2, xb, 0, 0, output_count, hidden_l, dim, &m.lora.w3[l])
             }
-            total_h := output_count * hidden
+            total_h := output_count * hidden_l
             apply_ffn_activation_mt(m, hb, hb2, total_h, cfg.use_geglu)
             if (use_q4 || use_q8) && use_q8_act { quantize_q8_0(hb, xq, xs, total_h) }
-            _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, hb, xq, xs, m.w2_off[l], output_count, dim, hidden) >>>
-            if m.lora.active { apply_lora_rows(xb2, hb, 0, 0, output_count, dim, hidden, &m.lora.w2[l]) }
+            _ := matmat_dispatch(m, use_q4, use_q8, m.layers_p4, use_q8_act, xb2, hb, xq, xs, m.w2_off[l], output_count, dim, hidden_l) >>>
+            if m.lora.active { apply_lora_rows(xb2, hb, 0, 0, output_count, dim, hidden_l, &m.lora.w2[l]) }
         }
         if m.has_post_norms {
             rmsnorm_forward_rows(m, output_count, xb2, &m.post_ffn_norms[l], xb, q, hb, decoding)
             for i in 0:(output_count * dim) { xb2[i] = xb[i] }
         }
-        if !final_layer {
+        if cfg.is_gemma4 {
+            vadd_inplace(x, xb2, output_count * dim)
+            if cfg.n_embd_per_layer > 0 {
+                d_ple := cfg.n_embd_per_layer
+                $g_ple := alloc_zeros(output_count * d_ple)
+                $g_act := alloc_zeros(output_count * d_ple)
+                $ple_slice := alloc_zeros(output_count * d_ple)
+                _ := matmat_dispatch(m, false, false, false, false, $&g_ple, x, xq, xs, m.ple_inp_gate_off[l], output_count, d_ple, dim) >>>
+                for t in 0:output_count {
+                    src_p := ((output_start + t) * cfg.n_layers + l) * d_ple
+                    dst_p := t * d_ple
+                    for j in 0:d_ple { ple_slice[dst_p + j] = ple_buf[src_p + j] }
+                }
+                tensor.geglu_f32($&g_act, &g_ple, &ple_slice, output_count * d_ple)
+                _ := matmat_dispatch(m, false, false, false, false, xb2, &g_act, xq, xs, m.ple_proj_off[l], output_count, dim, d_ple) >>>
+                rmsnorm_forward_rows(m, output_count, xb2, &m.ple_post_norm[l], xb, q, hb, decoding)
+                vadd_inplace(x, xb, output_count * dim)
+            }
+            if m.layer_output_scale.len > l && m.layer_output_scale[l] != f32(1.0) {
+                sc := m.layer_output_scale[l]
+                for i in 0:(output_count * dim) { x[i] = x[i] * sc }
+            }
+            if final_layer {
+                for i in 0:(output_count * dim) { xb2[i] = f32(0) }
+            }
+        } else if !final_layer {
             vadd_inplace(x, xb2, output_count * dim)
         }
     }
@@ -6421,7 +7192,8 @@ fn forward_prefill_batch(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
         is_last := off + count == tokens.len
         for t in 0:count {
             _ := load_embed_row(m, tokens[off + t], x, t * cfg.dim) >>>
-            row := prepare_forward_row(kv, slot, pos_base + off + t) >>>
+            $row := prepare_forward_row(kv, slot, pos_base + off + t) >>>
+            row.token = tokens[off + t]
             row_cache[t] = row
         }
         $final_count := 0
@@ -6647,7 +7419,8 @@ fn forward_decode_batch(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
     for t in 0:count {
         input := &inputs[t]
         _ := load_embed_row(m, input.token, x, t * dim) >>>
-        row := prepare_forward_row(kv, input.slot, input.pos) >>>
+        $row := prepare_forward_row(kv, input.slot, input.pos) >>>
+        row.token = input.token
         row_cache[t] = row
     }
     _ := forward_rows(m, kv, row_cache, count, 0, count, true, true, x, xb, xb2, q, k, v, hb, hb2, xq, xs) >>>
@@ -6928,7 +7701,7 @@ fn hex_byte_token(b int) string {
 }
 
 fn is_spm_tok(m &Model) bool {
-    << m.cfg.tok_model == "llama" || m.cfg.tok_model == "spm"
+    << m.cfg.tok_model == "llama" || m.cfg.tok_model == "spm" || m.cfg.tok_model == "gemma4"
 }
 
 fn spm_escape_spaces(s &string) string {
@@ -7097,6 +7870,31 @@ fn encode_text_segment(m &Model, seg &string, ids $&[]int, is_first bool) {
         }
         <<
     }
+    if m.cfg.tok_model == "gemma4" {
+        $i := 0
+        while i < seg.len {
+            if (*seg)[i] == 10 {
+                $j := i + 1
+                while j < seg.len && (*seg)[j] == 10 { j += 1 }
+                nl := (*seg)[i:j]
+                nid := m.vocab_map.get_or(nl, -1)
+                if nid >= 0 {
+                    ids.push(nid)
+                } else {
+                    bpe_merge_chunk(m, &nl, ids)
+                }
+                i = j
+            } else {
+                $j := i + 1
+                while j < seg.len && (*seg)[j] != 10 { j += 1 }
+                chunk := (*seg)[i:j]
+                norm := spm_escape_spaces(&chunk)
+                bpe_merge_chunk(m, &norm, ids)
+                i = j
+            }
+        }
+        <<
+    }
     if is_spm_tok(m) {
         $norm := spm_escape_spaces(seg)
         if is_first && !gguf_starts_with(&norm, "▁") {
@@ -7129,7 +7927,7 @@ fn encode_prompt(m &Model, input &string) []int {
         << ids
     }
 
-    candidates := ["<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|end_of_text|>", "<start_of_turn>", "<end_of_turn>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "</s>", "<|endoftext|>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
+    candidates := ["<bos>", "<eos>", "<|turn>", "<turn|>", "<|thought>", "<thought|>", "<|im_start|>", "<|im_end|>", "<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|end_of_text|>", "<start_of_turn>", "<end_of_turn>", "[INST]", "[/INST]", "[TOOL_RESULTS]", "</s>", "<|endoftext|>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]
     $spec_toks := []string{}
     $spec_ids := []int{}
     for ci in 0:candidates.len {
@@ -7172,6 +7970,13 @@ fn encode_prompt(m &Model, input &string) []int {
         }
     } else {
         encode_text_segment(m, input, $&ids, true)
+    }
+    if (m.cfg.arch == "gemma4" || m.cfg.tok_model == "gemma4") && m.cfg.bos_token_id >= 0 {
+        if ids.len == 0 || ids[0] != m.cfg.bos_token_id {
+            $with_bos := [m.cfg.bos_token_id]
+            for i in 0:ids.len { with_bos.push(ids[i]) }
+            << with_bos
+        }
     }
     if ids.len == 0 { ids.push(0) }
     << ids
@@ -11711,7 +12516,7 @@ fn run_train_distill(m &Model, kv $&PagedKvCache,
     }
     $tkv := new_paged_kv_cache(&teacher.cfg, 1, kv_dtype) >>>
     $trow_cache := []ForwardRow{}
-    for _ in 0:PREFILL_CHUNK { trow_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0}) }
+    for _ in 0:PREFILL_CHUNK { trow_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1}) }
     $tsx := alloc_zeros(PREFILL_CHUNK * teacher.cfg.dim)
     $tsxb_w := max_kv_buf_dim(&teacher.cfg)
     if max_q_buf_dim(&teacher.cfg) > tsxb_w { tsxb_w = max_q_buf_dim(&teacher.cfg) }
@@ -12374,6 +13179,8 @@ fn init_model_mt_scratch(m $&Model, batch_cap int) {
     if kvd > max_layer_rows { max_layer_rows = kvd }
     hd := ffn_max_hidden(&m.cfg)
     if hd > max_layer_rows { max_layer_rows = hd }
+    ple_total := m.cfg.n_embd_per_layer * m.cfg.n_layers
+    if ple_total > max_layer_rows { max_layer_rows = ple_total }
 
     $gemm_floats := 0
     if m.n_threads > 1 {
@@ -12417,6 +13224,8 @@ fn resolve_metal_binding(m &Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
         if kind == COMPACT_Q4_K { << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q4_K, buf_idx: bidx, off: boff} }
         if kind == COMPACT_Q5_K { << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q5_K, buf_idx: bidx, off: boff} }
         if kind == COMPACT_Q6_K { << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q6_K, buf_idx: bidx, off: boff} }
+        if kind == COMPACT_IQ3_S { << gpu_metal.MatrixBinding{kind: gpu_metal.WK_IQ3_S, buf_idx: bidx, off: boff} }
+        if is_compact_bf16(&m.compact_weights, cidx) { << gpu_metal.MatrixBinding{kind: gpu_metal.WK_BF16, buf_idx: bidx, off: boff} }
         << gpu_metal.empty_binding()
     }
     if is_q4 {
@@ -12430,7 +13239,7 @@ fn resolve_metal_binding(m &Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
     << gpu_metal.MatrixBinding{kind: gpu_metal.WK_F32, buf_idx: -1, off: off}
 }
 
-fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) {
+fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, kv_f16 bool) {
     if gpu_layers_arg == 0 { << }
     $ngl := gpu_layers_arg
     if ngl < 0 || ngl > m.cfg.n_layers { ngl = m.cfg.n_layers }
@@ -12439,25 +13248,49 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
         eprintln("gpu_metal: unsupported model config, falling back to CPU")
         <<
     }
+    if m.cfg.is_gemma4 {
+        for l in 0:ngl {
+            if m.cfg.layer_head_dim[l] <= 0 || m.cfg.layer_head_dim[l] > 512 || m.cfg.layer_n_kv_heads[l] <= 0 || (m.cfg.n_heads % m.cfg.layer_n_kv_heads[l]) != 0 {
+                eprintln("gpu_metal: unsupported gemma4 layer geometry, falling back to CPU")
+                <<
+            }
+        }
+    }
     $dummy_maps := []int{}
     for mi in 0:m.compact_weights.mappings.len { dummy_maps.push(mi + 1) }
     dummy_data := 999
+    if m.cfg.n_embd_per_layer > 0 {
+        if resolve_metal_binding(m, m.ple_tok_embd_off, false, false, false, &dummy_maps, dummy_data).kind < 0 ||
+           resolve_metal_binding(m, m.ple_model_proj_off, false, false, false, &dummy_maps, dummy_data).kind < 0 {
+            eprintln("gpu_metal: unsupported gemma4 PLE global weight quantization, falling back to CPU")
+            <<
+        }
+    }
     for l in 0:ngl {
+        has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+        k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
         if resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
-           resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
-           resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+           (has_kv_l && resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
+           (has_kv_l && !k_eq_v_l && resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
            resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
            resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
            resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
            resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
-            eprintln("gpu_metal: unsupported layer weight quantization (expected F32, Q4_0/Q8_0 p4k4, or Q4_K/Q5_K/Q6_K), falling back to CPU")
+            eprintln("gpu_metal: unsupported layer weight quantization, falling back to CPU")
             <<
+        }
+        if m.cfg.n_embd_per_layer > 0 {
+            if resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.ple_proj_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported gemma4 layer PLE weight quantization, falling back to CPU")
+                <<
+            }
         }
     }
     lm_pre := resolve_metal_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, &dummy_maps, dummy_data)
     can_lm_head := (ngl == m.cfg.n_layers) && (lm_pre.kind >= 0)
 
-    $extra_floats := m.final_norm.len + m.rope_cos.len + m.rope_sin.len + 64
+    $extra_floats := m.final_norm.len + m.rope_cos.len + m.rope_sin.len + m.rope_cos_swa.len + m.rope_sin_swa.len + m.ple_proj_norm.len + 64
     for l in 0:ngl {
         extra_floats += m.attn_norms[l].len + m.ffn_norms[l].len
         if m.has_qk_norm && l < m.q_norms.len && l < m.k_norms.len {
@@ -12469,6 +13302,9 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
         if m.has_qkv_bias && l < m.bq.len && l < m.bk.len && l < m.bv.len {
             extra_floats += m.bq[l].len + m.bk[l].len + m.bv[l].len
         }
+        if m.cfg.n_embd_per_layer > 0 && l < m.ple_post_norm.len {
+            extra_floats += m.ple_post_norm[l].len
+        }
     }
 
     $q_dim := m.cfg.q_dim
@@ -12477,6 +13313,8 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
     if rope_dim <= 0 { rope_dim = m.cfg.head_dim }
     $rope_tlen := 0
     if rope_dim >= 2 { rope_tlen = m.rope_cos.len }
+    $rope_tlen_swa := 0
+    if m.cfg.rope_dim_swa >= 2 { rope_tlen_swa = m.rope_cos_swa.len }
 
     spec := gpu_metal.MetalSpec{
         dim: m.cfg.dim,
@@ -12507,7 +13345,16 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
         has_qkv_bias: m.has_qkv_bias,
         has_qk_norm: m.has_qk_norm,
         has_post_norms: m.has_post_norms,
-        has_lm_head: can_lm_head
+        has_lm_head: can_lm_head,
+        kv_f16: kv_f16,
+        is_gemma4: m.cfg.is_gemma4,
+        n_kv_layers: m.cfg.n_kv_layers,
+        n_embd_per_layer: m.cfg.n_embd_per_layer,
+        attn_scale: m.cfg.attn_scale,
+        has_v_norm: m.cfg.has_v_norm,
+        rope_dim_swa: m.cfg.rope_dim_swa,
+        rope_table_len_swa: rope_tlen_swa,
+        rope_theta_swa: m.cfg.rope_theta_swa
     }
 
     $w_ptr := ffi.null()
@@ -12568,8 +13415,30 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
         <<
     }
     eng.set_rope_offs(rcos_off, rsin_off)
+    if m.rope_cos_swa.len > 0 && m.rope_sin_swa.len > 0 {
+        scos_off := eng.append_f32_slice(&m.rope_cos_swa) >>> (_) {
+            eng.close()
+            <<
+        }
+        ssin_off := eng.append_f32_slice(&m.rope_sin_swa) >>> (_) {
+            eng.close()
+            <<
+        }
+        eng.set_rope_swa_offs(scos_off, ssin_off)
+    }
+    if m.cfg.n_embd_per_layer > 0 {
+        ppn_off := eng.append_f32_slice(&m.ple_proj_norm) >>> (_) {
+            eng.close()
+            <<
+        }
+        ptok_b := resolve_metal_binding(m, m.ple_tok_embd_off, false, false, false, &kq_map_bufs, kq_data_buf)
+        pprj_b := resolve_metal_binding(m, m.ple_model_proj_off, false, false, false, &kq_map_bufs, kq_data_buf)
+        eng.set_ple_global(ptok_b, pprj_b, ppn_off)
+    }
 
     for l in 0:ngl {
+        has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+        k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
         an := eng.append_f32_slice(&m.attn_norms[l]) >>> (_) {
             eng.close()
             <<
@@ -12578,16 +13447,20 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
             eng.close()
             <<
         }
-        $qn := 0
-        $kn := 0
+        $qn := -1
+        $kn := -1
         if m.has_qk_norm && l < m.q_norms.len && l < m.k_norms.len {
-            qn = eng.append_f32_slice(&m.q_norms[l]) >>> (_) {
-                eng.close()
-                <<
+            if m.q_norms[l].len > 0 {
+                qn = eng.append_f32_slice(&m.q_norms[l]) >>> (_) {
+                    eng.close()
+                    <<
+                }
             }
-            kn = eng.append_f32_slice(&m.k_norms[l]) >>> (_) {
-                eng.close()
-                <<
+            if has_kv_l && m.k_norms[l].len > 0 {
+                kn = eng.append_f32_slice(&m.k_norms[l]) >>> (_) {
+                    eng.close()
+                    <<
+                }
             }
         }
         $pan := 0
@@ -12621,13 +13494,35 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int) 
         }
         eng.set_layer_meta(l, an, fnm, qn, kn, pan, pfn, bqo, bko, bvo)
         wq_b := resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        wk_b := resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        wv_b := resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+        $wk_b := gpu_metal.empty_binding()
+        $wv_b := gpu_metal.empty_binding()
+        if has_kv_l {
+            wk_b = resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+            if !k_eq_v_l {
+                wv_b = resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+            }
+        }
         wo_b := resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
         w1_b := resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
         w2_b := resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
         w3_b := resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
         eng.set_layer_weights(l, wq_b, wk_b, wv_b, wo_b, w1_b, w2_b, w3_b)
+        if m.cfg.is_gemma4 {
+            $ple_ig_b := gpu_metal.empty_binding()
+            $ple_pr_b := gpu_metal.empty_binding()
+            $ple_pn_off := 0
+            if m.cfg.n_embd_per_layer > 0 {
+                ple_ig_b = resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                ple_pr_b = resolve_metal_binding(m, m.ple_proj_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                ple_pn_off = eng.append_f32_slice(&m.ple_post_norm[l]) >>> (_) {
+                    eng.close()
+                    <<
+                }
+            }
+            $los := f32(1.0)
+            if m.layer_output_scale.len > l { los = m.layer_output_scale[l] }
+            eng.set_layer_gemma4(l, m.cfg.layer_is_swa[l], m.cfg.layer_head_dim[l], m.cfg.layer_n_kv_heads[l], m.cfg.layer_hidden_dim[l], m.cfg.layer_kv_source[l], k_eq_v_l, los, ple_ig_b, ple_pr_b, ple_pn_off)
+        }
     }
 
     emb_b := resolve_metal_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, &kq_map_bufs, kq_data_buf)
@@ -13416,11 +14311,12 @@ fn main() int {
     if gpu_layers_arg != 0 && batch_cap < 64 { batch_cap = 64 }
     init_model_mt_scratch($&model, batch_cap)
     if mode == "verify" || mode == "verify-f32act" || mode == "bench" || mode == "bench-f32act" || mode == "generate" || mode == "perplexity" || mode == "serve" {
-        init_model_metal($&model, gpu_layers_arg, kv_slots, batch_cap)
+        use_kv_f16 := kv_dtype.element_bytes() == 2 && kv_dtype.encode_bits(f32(1.0)) == 0x3c00
+        init_model_metal($&model, gpu_layers_arg, kv_slots, batch_cap, use_kv_f16)
     }
     $row_cache := []ForwardRow{}
     for _ in 0:batch_cap {
-        row_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0})
+        row_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1})
     }
     $sx := alloc_zeros(batch_cap * model.cfg.dim)
     $sxb_w := max_kv_buf_dim(&model.cfg)
@@ -13467,6 +14363,7 @@ fn main() int {
             else if wkind == COMPACT_Q4_K { fmt = "q4_k" }
             else if wkind == COMPACT_Q5_K { fmt = "q5_k" }
             else if wkind == COMPACT_Q6_K { fmt = "q6_k" }
+            else if wkind == COMPACT_IQ3_S { fmt = "iq3_s" }
             else if wkind == COMPACT_Q4_1 { fmt = "q4_1" }
             else if wkind == COMPACT_Q5_0 { fmt = "q5_0" }
             else if wkind == COMPACT_Q5_1 { fmt = "q5_1" }
@@ -13483,6 +14380,7 @@ fn main() int {
         }
         if model.is_moe { println("expert_count:" + str(model.cfg.expert_count)) }
         if model.is_mamba { println("is_mamba:true") }
+        if model.cfg.is_gemma4 { println("is_gemma4:true") }
         if model.cfg.rope_scaling_type.len > 0 { println("rope_scaling:" + model.cfg.rope_scaling_type) }
 
         $seq_results := []ClientResult{}
@@ -13926,7 +14824,7 @@ fn main() int {
             }
             $drow_cache := []ForwardRow{}
             for _ in 0:PREFILL_CHUNK {
-                drow_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0})
+                drow_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1})
             }
             $dx := alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
             $dxb_w := max_kv_buf_dim(&draft.cfg)
