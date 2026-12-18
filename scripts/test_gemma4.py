@@ -716,7 +716,7 @@ def test_real_e2b(exe, model_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default="/Users/dmy/work/xulang-org/xllm/build/xllm")
+    ap.add_argument("--exe", default=str(Path(__file__).resolve().parents[1] / "build" / "xllm"))
     ap.add_argument("--skip-real", action="store_true")
     args = ap.parse_args()
 
