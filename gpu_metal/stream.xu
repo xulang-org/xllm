@@ -1,0 +1,651 @@
+@gpu_metal
+
+#errors
+#ffi
+core #runtime/core
+
+const O_RDONLY_FD = 0
+const F_NOCACHE_MACOS = 48
+const MADV_RANDOM_POSIX = 1
+const MADV_SEQUENTIAL_POSIX = 2
+const PREAD_CHUNK_MAX = 167772160
+const MT_PREAD_MIN_BYTES = 16777216
+
+const IO_OFF_MUTEX = 0
+const IO_OFF_CV_WORK = 128
+const IO_OFF_CV_DONE = 256
+const IO_OFF_FP_LOCK = 384
+const IO_OFF_FP_UNLOCK = 392
+const IO_OFF_FP_WAIT = 400
+const IO_OFF_FP_SIGNAL = 408
+const IO_OFF_FP_PREAD = 416
+const IO_OFF_JOB_GEN = 424
+const IO_OFF_DONE_GEN = 432
+const IO_OFF_STOP = 440
+const IO_OFF_ERR = 448
+const IO_OFF_RING = 456
+const IO_OFF_THREAD = 584
+const IO_STATE_BYTES = 640
+
+const PF_OFF_PENDING = 0
+const PF_OFF_R0 = 8
+const PF_OFF_R1 = 16
+const PF_OFF_G0 = 24
+const PF_OFF_G1 = 32
+const PF_OFF_G2 = 40
+const PF_OFF_G3 = 48
+const PF_CTRL_BYTES = 64
+
+extern "C" {
+    fn c_open_ro(path c_ptr, flags c_int, mode c_int) c_int = "open"
+    fn c_close_fd(fd c_int) c_int = "close"
+    fn c_fcntl_int(fd c_int, cmd c_int, arg c_int) c_int = "fcntl"
+    fn c_mincore(addr c_ptr, length c_size, vec c_ptr) c_int = "mincore"
+    fn c_madvise(addr c_ptr, length c_size, advice c_int) c_int = "madvise"
+    fn c_pread_bytes(fd c_int, buf c_ptr, count c_size, offset i64) i64 = "pread"
+    fn c_io_mutex_init(mu c_ptr, attr c_ptr) c_int = "pthread_mutex_init"
+    fn c_io_mutex_lock(mu c_ptr) c_int = "pthread_mutex_lock"
+    fn c_io_mutex_unlock(mu c_ptr) c_int = "pthread_mutex_unlock"
+    fn c_io_mutex_destroy(mu c_ptr) c_int = "pthread_mutex_destroy"
+    fn c_io_cond_init(cv c_ptr, attr c_ptr) c_int = "pthread_cond_init"
+    fn c_io_cond_wait(cv c_ptr, mu c_ptr) c_int = "pthread_cond_wait"
+    fn c_io_cond_signal(cv c_ptr) c_int = "pthread_cond_signal"
+    fn c_io_cond_destroy(cv c_ptr) c_int = "pthread_cond_destroy"
+    fn c_io_thread_create(th c_ptr, attr c_ptr, start c_ptr, arg c_ptr) c_int = "pthread_create"
+    fn c_io_thread_join(th c_ptr, retval c_ptr) c_int = "pthread_join"
+}
+
+extern "C" {
+    fn c_dyn_io_lock(fp c_ptr, mu c_ptr) c_int = dynamic
+    fn c_dyn_io_unlock(fp c_ptr, mu c_ptr) c_int = dynamic
+    fn c_dyn_io_wait(fp c_ptr, cv c_ptr, mu c_ptr) c_int = dynamic
+    fn c_dyn_io_signal(fp c_ptr, cv c_ptr) c_int = dynamic
+    fn c_dyn_io_pread(fp c_ptr, fd c_int, buf c_ptr, count c_size, offset i64) i64 = dynamic
+}
+
+pub struct StreamSpan {
+    pub file_off int
+    pub byte_len int
+    pub dst_off int
+}
+
+pub struct StreamLayerPlan {
+    pub layer_idx int
+    pub ring_slot int
+    pub spans []StreamSpan
+    pub total_bytes int
+}
+
+pub struct StreamIoHelper {
+    st0 c_ptr
+    st1 c_ptr
+    st2 c_ptr
+    st3 c_ptr
+    ctrl c_ptr
+    n_workers int
+    pub active bool
+}
+
+pub fn empty_io_helper() StreamIoHelper {
+    << StreamIoHelper{st0: ffi.null(), st1: ffi.null(), st2: ffi.null(), st3: ffi.null(), ctrl: ffi.null(), n_workers: 0, active: false}
+}
+
+fn io_worker_main(st c_ptr) c_ptr {
+    unsafe {
+        mu := ffi.offset(st, IO_OFF_MUTEX)
+        cv_work := ffi.offset(st, IO_OFF_CV_WORK)
+        cv_done := ffi.offset(st, IO_OFF_CV_DONE)
+        fp_lock := ffi.read_ptr(st, IO_OFF_FP_LOCK)
+        fp_unlock := ffi.read_ptr(st, IO_OFF_FP_UNLOCK)
+        fp_wait := ffi.read_ptr(st, IO_OFF_FP_WAIT)
+        fp_signal := ffi.read_ptr(st, IO_OFF_FP_SIGNAL)
+        fp_pread := ffi.read_ptr(st, IO_OFF_FP_PREAD)
+
+        $seen_gen := 0
+        _ := c_dyn_io_lock(fp_lock, mu)
+        while true {
+            while ffi.read_i64(st, IO_OFF_JOB_GEN) == seen_gen && ffi.read_i64(st, IO_OFF_STOP) == 0 {
+                _ := c_dyn_io_wait(fp_wait, cv_work, mu)
+            }
+            if ffi.read_i64(st, IO_OFF_STOP) != 0 { <- }
+            job := seen_gen + 1
+            slot_off := IO_OFF_RING + ((job - 1) & 3) * 32
+            fd := ffi.read_i64(st, slot_off)
+            dst := ffi.read_ptr(st, slot_off + 8)
+            blen := ffi.read_i64(st, slot_off + 16)
+            foff := ffi.read_i64(st, slot_off + 24)
+            _ := c_dyn_io_unlock(fp_unlock, mu)
+
+            $done := 0
+            $err := 0
+            $retries := 0
+            while done < blen {
+                $n := blen - done
+                if n > PREAD_CHUNK_MAX { n = PREAD_CHUNK_MAX }
+                r := int(c_dyn_io_pread(fp_pread, c_int(fd), ffi.offset(dst, done), c_size(n), i64(foff + done)))
+                if r == 0 {
+                    err = 1
+                    <-
+                }
+                if r < 0 {
+                    retries += 1
+                    if retries > 8 {
+                        err = 1
+                        <-
+                    }
+                    ->
+                }
+                retries = 0
+                done += r
+            }
+
+            _ := c_dyn_io_lock(fp_lock, mu)
+            seen_gen = job
+            if err != 0 {
+                ffi.write_i64(st, IO_OFF_ERR, err)
+            }
+            ffi.write_i64(st, IO_OFF_DONE_GEN, job)
+            _ := c_dyn_io_signal(fp_signal, cv_done)
+        }
+        _ := c_dyn_io_unlock(fp_unlock, mu)
+    }
+    << ffi.null()
+}
+
+fn alloc_single_io_worker() c_ptr {
+    unsafe {
+        st := ffi.calloc(IO_STATE_BYTES)
+        if ffi.is_null(st) { << ffi.null() }
+        mu := ffi.offset(st, IO_OFF_MUTEX)
+        cv_work := ffi.offset(st, IO_OFF_CV_WORK)
+        cv_done := ffi.offset(st, IO_OFF_CV_DONE)
+        if c_io_mutex_init(mu, ffi.null()) != 0 {
+            ffi.free(st)
+            << ffi.null()
+        }
+        if c_io_cond_init(cv_work, ffi.null()) != 0 {
+            _ := c_io_mutex_destroy(mu)
+            ffi.free(st)
+            << ffi.null()
+        }
+        if c_io_cond_init(cv_done, ffi.null()) != 0 {
+            _ := c_io_cond_destroy(cv_work)
+            _ := c_io_mutex_destroy(mu)
+            ffi.free(st)
+            << ffi.null()
+        }
+        fp_lock := ffi.dlsym_default(&"pthread_mutex_lock")
+        fp_unlock := ffi.dlsym_default(&"pthread_mutex_unlock")
+        fp_wait := ffi.dlsym_default(&"pthread_cond_wait")
+        fp_signal := ffi.dlsym_default(&"pthread_cond_signal")
+        fp_pread := ffi.dlsym_default(&"pread")
+        if ffi.is_null(fp_lock) || ffi.is_null(fp_unlock) || ffi.is_null(fp_wait) || ffi.is_null(fp_signal) || ffi.is_null(fp_pread) {
+            _ := c_io_cond_destroy(cv_done)
+            _ := c_io_cond_destroy(cv_work)
+            _ := c_io_mutex_destroy(mu)
+            ffi.free(st)
+            << ffi.null()
+        }
+        ffi.write_ptr(st, IO_OFF_FP_LOCK, fp_lock)
+        ffi.write_ptr(st, IO_OFF_FP_UNLOCK, fp_unlock)
+        ffi.write_ptr(st, IO_OFF_FP_WAIT, fp_wait)
+        ffi.write_ptr(st, IO_OFF_FP_SIGNAL, fp_signal)
+        ffi.write_ptr(st, IO_OFF_FP_PREAD, fp_pread)
+        th_ptr := ffi.offset(st, IO_OFF_THREAD)
+        if c_io_thread_create(th_ptr, ffi.null(), c_callback(io_worker_main), st) != 0 {
+            _ := c_io_cond_destroy(cv_done)
+            _ := c_io_cond_destroy(cv_work)
+            _ := c_io_mutex_destroy(mu)
+            ffi.free(st)
+            << ffi.null()
+        }
+        << st
+    }
+}
+
+fn close_single_io_worker(st c_ptr) {
+    if ffi.is_null(st) { << }
+    unsafe {
+        mu := ffi.offset(st, IO_OFF_MUTEX)
+        cv_work := ffi.offset(st, IO_OFF_CV_WORK)
+        cv_done := ffi.offset(st, IO_OFF_CV_DONE)
+        _ := c_io_mutex_lock(mu)
+        ffi.write_i64(st, IO_OFF_STOP, 1)
+        _ := c_io_cond_signal(cv_work)
+        _ := c_io_mutex_unlock(mu)
+        th := ffi.read_ptr(st, IO_OFF_THREAD)
+        _ := c_io_thread_join(th, ffi.null())
+        _ := c_io_cond_destroy(cv_done)
+        _ := c_io_cond_destroy(cv_work)
+        _ := c_io_mutex_destroy(mu)
+        ffi.free(st)
+    }
+}
+
+pub fn stream_io_helper_create() StreamIoHelper {
+    os := xu_target_os()
+    if os != 0 && os != 1 { << empty_io_helper() }
+    core.rt_mt_enable()
+    s0 := alloc_single_io_worker()
+    if ffi.is_null(s0) { << empty_io_helper() }
+    $ctrl := ffi.null()
+    unsafe { ctrl = ffi.calloc(PF_CTRL_BYTES) }
+    s1 := alloc_single_io_worker()
+    s2 := alloc_single_io_worker()
+    s3 := alloc_single_io_worker()
+    if !ffi.is_null(s1) && !ffi.is_null(s2) && !ffi.is_null(s3) {
+        << StreamIoHelper{st0: s0, st1: s1, st2: s2, st3: s3, ctrl: ctrl, n_workers: 4, active: true}
+    }
+    close_single_io_worker(s3)
+    if !ffi.is_null(s1) && !ffi.is_null(s2) {
+        << StreamIoHelper{st0: s0, st1: s1, st2: s2, st3: ffi.null(), ctrl: ctrl, n_workers: 3, active: true}
+    }
+    close_single_io_worker(s1)
+    close_single_io_worker(s2)
+    << StreamIoHelper{st0: s0, st1: ffi.null(), st2: ffi.null(), st3: ffi.null(), ctrl: ctrl, n_workers: 1, active: true}
+}
+
+pub fn stream_io_helper_close(h $&StreamIoHelper) {
+    if h.active {
+        close_single_io_worker(h.st0)
+        close_single_io_worker(h.st1)
+        close_single_io_worker(h.st2)
+        close_single_io_worker(h.st3)
+    }
+    if !ffi.is_null(h.ctrl) {
+        unsafe { ffi.free(h.ctrl) }
+    }
+    h.st0 = ffi.null()
+    h.st1 = ffi.null()
+    h.st2 = ffi.null()
+    h.st3 = ffi.null()
+    h.ctrl = ffi.null()
+    h.n_workers = 0
+    h.active = false
+}
+
+pub fn stream_open_nocache(path &string) int {
+    if path.len <= 0 {
+        >> errors.new("gpu_metal: empty stream path")
+    }
+    $cpath := []u8{}
+    cpath.reserve(path.len + 1)
+    for i in 0:path.len {
+        cpath.push(u8((*path)[i] & 255))
+    }
+    cpath.push(u8(0))
+    $fd := c_int(-1)
+    unsafe {
+        fd = c_open_ro(ffi.bytes_ptr(&cpath), c_int(O_RDONLY_FD), c_int(0))
+    }
+    if int(fd) < 0 {
+        >> errors.new("gpu_metal: open failed for streaming weight file")
+    }
+    if xu_target_os() == 0 {
+        unsafe { _ := c_fcntl_int(fd, c_int(F_NOCACHE_MACOS), c_int(1)) }
+    }
+    << int(fd)
+}
+
+pub fn stream_close_fd(fd int) {
+    if fd >= 0 {
+        unsafe { _ := c_close_fd(c_int(fd)) }
+    }
+}
+
+pub unsafe fn stream_pread_exact(fd int, dst c_ptr, byte_len int, file_off int) int {
+    if byte_len <= 0 { << 0 }
+    if fd < 0 || ffi.is_null(dst) || file_off < 0 {
+        >> errors.new("gpu_metal: invalid pread arguments")
+    }
+    $done := 0
+    $retries := 0
+    while done < byte_len {
+        $n := byte_len - done
+        if n > PREAD_CHUNK_MAX { n = PREAD_CHUNK_MAX }
+        r := int(c_pread_bytes(c_int(fd), ffi.offset(dst, done), c_size(n), i64(file_off + done)))
+        if r == 0 {
+            >> errors.new("gpu_metal: unexpected EOF during weight stream pread")
+        }
+        if r < 0 {
+            retries += 1
+            if retries > 8 {
+                >> errors.new("gpu_metal: weight stream pread failed")
+            }
+            ->
+        }
+        retries = 0
+        done += r
+    }
+    << 0
+}
+
+pub unsafe fn stream_load_layer_into_slot(fd int, plan &StreamLayerPlan, dst_ptr c_ptr) int {
+    for i in 0:plan.spans.len {
+        sp := &plan.spans[i]
+        stream_pread_exact(fd, ffi.offset(dst_ptr, sp.dst_off), sp.byte_len, sp.file_off) >>>
+    }
+    << 0
+}
+
+unsafe fn stream_pread_quiet(fd int, dst c_ptr, byte_len int, file_off int) int {
+    _ := stream_pread_exact(fd, dst, byte_len, file_off) >>> (_) { << 1 }
+    << 0
+}
+
+unsafe fn dispatch_io_worker(st c_ptr, fd int, dst c_ptr, blen int, foff int) int {
+    mu := ffi.offset(st, IO_OFF_MUTEX)
+    cv_work := ffi.offset(st, IO_OFF_CV_WORK)
+    _ := c_io_mutex_lock(mu)
+    next_gen := ffi.read_i64(st, IO_OFF_JOB_GEN) + 1
+    slot_off := IO_OFF_RING + ((next_gen - 1) & 3) * 32
+    ffi.write_i64(st, slot_off, fd)
+    ffi.write_ptr(st, slot_off + 8, dst)
+    ffi.write_i64(st, slot_off + 16, blen)
+    ffi.write_i64(st, slot_off + 24, foff)
+    ffi.write_i64(st, IO_OFF_JOB_GEN, next_gen)
+    _ := c_io_cond_signal(cv_work)
+    _ := c_io_mutex_unlock(mu)
+    << next_gen
+}
+
+unsafe fn wait_io_worker(st c_ptr, want_gen int) int {
+    mu := ffi.offset(st, IO_OFF_MUTEX)
+    cv_done := ffi.offset(st, IO_OFF_CV_DONE)
+    _ := c_io_mutex_lock(mu)
+    while ffi.read_i64(st, IO_OFF_DONE_GEN) < want_gen {
+        _ := c_io_cond_wait(cv_done, mu)
+    }
+    err := ffi.read_i64(st, IO_OFF_ERR)
+    if ffi.read_i64(st, IO_OFF_DONE_GEN) == ffi.read_i64(st, IO_OFF_JOB_GEN) {
+        ffi.write_i64(st, IO_OFF_ERR, 0)
+    }
+    _ := c_io_mutex_unlock(mu)
+    << err
+}
+
+pub unsafe fn stream_ring_prefetched(h &StreamIoHelper, slot int) bool {
+    if ffi.is_null(h.ctrl) { << false }
+    if slot == 0 { << ffi.read_i64(h.ctrl, PF_OFF_R0) != 0 }
+    << ffi.read_i64(h.ctrl, PF_OFF_R1) != 0
+}
+
+pub unsafe fn stream_set_ring_prefetched(h &StreamIoHelper, slot int, val bool) {
+    if ffi.is_null(h.ctrl) { << }
+    $iv := 0
+    if val { iv = 1 }
+    if slot == 0 { ffi.write_i64(h.ctrl, PF_OFF_R0, iv) }
+    else { ffi.write_i64(h.ctrl, PF_OFF_R1, iv) }
+}
+
+pub unsafe fn stream_prefetch_layer_async(h &StreamIoHelper, fd int, plan &StreamLayerPlan, dst_ptr c_ptr, ring_slot int) bool {
+    if !h.active || h.n_workers < 4 || ffi.is_null(h.ctrl) || ffi.is_null(dst_ptr) { << false }
+    if plan.spans.len != 1 { << false }
+    sp := &plan.spans[0]
+    if sp.byte_len < MT_PREAD_MIN_BYTES { << false }
+    q := ((sp.byte_len / 4) / 16384) * 16384
+    if q < 16384 { << false }
+    g0 := dispatch_io_worker(h.st0, fd, ffi.offset(dst_ptr, sp.dst_off), q, sp.file_off)
+    g1 := dispatch_io_worker(h.st1, fd, ffi.offset(dst_ptr, sp.dst_off + q), q, sp.file_off + q)
+    g2 := dispatch_io_worker(h.st2, fd, ffi.offset(dst_ptr, sp.dst_off + q * 2), q, sp.file_off + q * 2)
+    g3 := dispatch_io_worker(h.st3, fd, ffi.offset(dst_ptr, sp.dst_off + q * 3), sp.byte_len - q * 3, sp.file_off + q * 3)
+    ffi.write_i64(h.ctrl, PF_OFF_G0, g0)
+    ffi.write_i64(h.ctrl, PF_OFF_G1, g1)
+    ffi.write_i64(h.ctrl, PF_OFF_G2, g2)
+    ffi.write_i64(h.ctrl, PF_OFF_G3, g3)
+    ffi.write_i64(h.ctrl, PF_OFF_PENDING, 1)
+    stream_set_ring_prefetched(h, ring_slot, true)
+    << true
+}
+
+pub unsafe fn stream_prefetch_wait(h &StreamIoHelper) int {
+    if !h.active || ffi.is_null(h.ctrl) { << 0 }
+    if ffi.read_i64(h.ctrl, PF_OFF_PENDING) == 0 { << 0 }
+    g0 := ffi.read_i64(h.ctrl, PF_OFF_G0)
+    g1 := ffi.read_i64(h.ctrl, PF_OFF_G1)
+    g2 := ffi.read_i64(h.ctrl, PF_OFF_G2)
+    g3 := ffi.read_i64(h.ctrl, PF_OFF_G3)
+    e0 := wait_io_worker(h.st0, g0)
+    e1 := wait_io_worker(h.st1, g1)
+    e2 := wait_io_worker(h.st2, g2)
+    e3 := wait_io_worker(h.st3, g3)
+    ffi.write_i64(h.ctrl, PF_OFF_PENDING, 0)
+    if e0 != 0 || e1 != 0 || e2 != 0 || e3 != 0 {
+        ffi.write_i64(h.ctrl, PF_OFF_R0, 0)
+        ffi.write_i64(h.ctrl, PF_OFF_R1, 0)
+        >> errors.new("gpu_metal: async stream prefetch pread failed")
+    }
+    << 0
+}
+
+fn prefault_worker_main(arg c_ptr) c_ptr {
+    unsafe {
+        base := ffi.read_ptr(arg, 0)
+        start_off := ffi.read_i64(arg, 8)
+        end_off := ffi.read_i64(arg, 16)
+        step := ffi.read_i64(arg, 24)
+        $off := start_off
+        $acc := 0
+        while off < end_off {
+            acc += int(ffi.read_u8(base, off))
+            off += step
+        }
+        ffi.write_i64(arg, 32, acc)
+    }
+    << ffi.null()
+}
+
+pub unsafe fn stream_region_mincore_pct(ptr c_ptr, byte_len int, page_size int) int {
+    os := xu_target_os()
+    if (os != 0 && os != 1) || ffi.is_null(ptr) || byte_len <= 0 { << 0 }
+    $pg := page_size
+    if pg <= 0 { pg = 16384 }
+    total_pages := (byte_len + pg - 1) / pg
+    if total_pages <= 0 { << 0 }
+    $samples := total_pages
+    if samples > 64 { samples = 64 }
+    vec := ffi.calloc(8)
+    if ffi.is_null(vec) { << 0 }
+    $resident := 0
+    for s in 0:samples {
+        if samples == 1 {
+            rc := int(c_mincore(ptr, c_size(pg), vec))
+            if rc != 0 {
+                ffi.free(vec)
+                << 0
+            }
+            if (int(ffi.read_u8(vec, 0)) & 1) != 0 { resident += 1 }
+        } else {
+            p_idx := (s * (total_pages - 1)) / (samples - 1)
+            off := p_idx * pg
+            rc := int(c_mincore(ffi.offset(ptr, off), c_size(pg), vec))
+            if rc != 0 {
+                ffi.free(vec)
+                << 0
+            }
+            if (int(ffi.read_u8(vec, 0)) & 1) != 0 { resident += 1 }
+        }
+    }
+    ffi.free(vec)
+    << (resident * 100) / samples
+}
+
+pub unsafe fn stream_advise_sequential(ptr c_ptr, aligned_len int) {
+    os := xu_target_os()
+    if (os != 0 && os != 1) || ffi.is_null(ptr) || aligned_len <= 0 { << }
+    _ := c_madvise(ptr, c_size(aligned_len), c_int(MADV_SEQUENTIAL_POSIX))
+}
+
+pub unsafe fn stream_advise_random_subrange(base_ptr c_ptr, byte_off int, byte_len int, page_size int) {
+    os := xu_target_os()
+    if (os != 0 && os != 1) || ffi.is_null(base_ptr) || byte_len <= 0 { << }
+    $pg := page_size
+    if pg <= 0 { pg = 16384 }
+    s_al := ((byte_off + pg - 1) / pg) * pg
+    e_al := ((byte_off + byte_len) / pg) * pg
+    if e_al > s_al {
+        _ := c_madvise(ffi.offset(base_ptr, s_al), c_size(e_al - s_al), c_int(MADV_RANDOM_POSIX))
+    }
+}
+
+pub unsafe fn stream_spans_mincore_pct(base_ptr c_ptr, offs &[]int, lens &[]int, page_size int) int {
+    os := xu_target_os()
+    if (os != 0 && os != 1) || ffi.is_null(base_ptr) || offs.len == 0 || offs.len != lens.len { << 0 }
+    $pg := page_size
+    if pg <= 0 { pg = 16384 }
+    $total_pages := 0
+    for i in 0:offs.len {
+        if lens[i] > 0 {
+            total_pages += (lens[i] + pg - 1) / pg
+        }
+    }
+    if total_pages <= 0 { << 0 }
+    $samples := total_pages
+    if samples > 64 { samples = 64 }
+    vec := ffi.calloc(8)
+    if ffi.is_null(vec) { << 0 }
+    $resident := 0
+    for s in 0:samples {
+        $target_p := 0
+        if samples > 1 {
+            target_p = (s * (total_pages - 1)) / (samples - 1)
+        }
+        $cur_p := 0
+        $found_off := 0
+        $found := false
+        for i in 0:offs.len {
+            if lens[i] <= 0 { -> }
+            np := (lens[i] + pg - 1) / pg
+            if target_p < cur_p + np {
+                found_off = offs[i] + (target_p - cur_p) * pg
+                found = true
+                <-
+            }
+            cur_p += np
+        }
+        if !found { -> }
+        p_al := (found_off / pg) * pg
+        rc := int(c_mincore(ffi.offset(base_ptr, p_al), c_size(pg), vec))
+        if rc != 0 {
+            ffi.free(vec)
+            << 0
+        }
+        if (int(ffi.read_u8(vec, 0)) & 1) != 0 { resident += 1 }
+    }
+    ffi.free(vec)
+    << (resident * 100) / samples
+}
+
+pub unsafe fn stream_prefault_spans_mt(base_ptr c_ptr, offs &[]int, lens &[]int, page_size int) {
+    if ffi.is_null(base_ptr) || offs.len == 0 || offs.len != lens.len { << }
+    $pg := page_size
+    if pg <= 0 { pg = 16384 }
+    for i in 0:offs.len {
+        bl := lens[i]
+        if bl <= 0 { -> }
+        sp_ptr := ffi.offset(base_ptr, offs[i])
+        if bl >= pg * 64 {
+            stream_prefault_region_mt(sp_ptr, bl, pg)
+        } else {
+            $off := 0
+            $acc := 0
+            while off < bl {
+                acc += int(ffi.read_u8(sp_ptr, off))
+                off += pg
+            }
+            _ := acc
+        }
+    }
+}
+
+pub unsafe fn stream_prefault_region_mt(ptr c_ptr, byte_len int, page_size int) {
+    if ffi.is_null(ptr) || byte_len <= 0 { << }
+    $pg := page_size
+    if pg <= 0 { pg = 16384 }
+    total_pages := (byte_len + pg - 1) / pg
+    if total_pages < 64 { << }
+    core.rt_mt_enable()
+    args := ffi.calloc(160)
+    ths := ffi.calloc(32)
+    if ffi.is_null(args) || ffi.is_null(ths) {
+        if !ffi.is_null(args) { ffi.free(args) }
+        if !ffi.is_null(ths) { ffi.free(ths) }
+        <<
+    }
+    $spawned := [false, false, false]
+    for t in 0:4 {
+        p0 := (total_pages * t) / 4
+        p1 := (total_pages * (t + 1)) / 4
+        s_off := p0 * pg
+        $e_off := p1 * pg
+        if e_off > byte_len { e_off = byte_len }
+        a_off := t * 40
+        ffi.write_ptr(args, a_off, ptr)
+        ffi.write_i64(args, a_off + 8, s_off)
+        ffi.write_i64(args, a_off + 16, e_off)
+        ffi.write_i64(args, a_off + 24, pg)
+        if t > 0 {
+            if c_io_thread_create(ffi.offset(ths, (t - 1) * 8), ffi.null(), c_callback(prefault_worker_main), ffi.offset(args, a_off)) == 0 {
+                spawned[t - 1] = true
+            }
+        }
+    }
+    _ := prefault_worker_main(args)
+    for t in 1:4 {
+        a_off := t * 40
+        if spawned[t - 1] {
+            th := ffi.read_ptr(ths, (t - 1) * 8)
+            _ := c_io_thread_join(th, ffi.null())
+        } else {
+            _ := prefault_worker_main(ffi.offset(args, a_off))
+        }
+    }
+    ffi.free(ths)
+    ffi.free(args)
+}
+
+pub unsafe fn stream_load_spans_mt(h &StreamIoHelper, fd int, spans &[]StreamSpan, dst_ptr c_ptr) int {
+    if !h.active || ffi.is_null(h.st0) {
+        for i in 0:spans.len {
+            sp := &spans[i]
+            stream_pread_exact(fd, ffi.offset(dst_ptr, sp.dst_off), sp.byte_len, sp.file_off) >>>
+        }
+        << 0
+    }
+    for i in 0:spans.len {
+        sp := &spans[i]
+        if sp.byte_len >= MT_PREAD_MIN_BYTES && h.n_workers >= 3 {
+            q := ((sp.byte_len / 4) / 16384) * 16384
+            if q >= 16384 {
+                g0 := dispatch_io_worker(h.st0, fd, ffi.offset(dst_ptr, sp.dst_off + q), q, sp.file_off + q)
+                g1 := dispatch_io_worker(h.st1, fd, ffi.offset(dst_ptr, sp.dst_off + q * 2), q, sp.file_off + q * 2)
+                g2 := dispatch_io_worker(h.st2, fd, ffi.offset(dst_ptr, sp.dst_off + q * 3), sp.byte_len - q * 3, sp.file_off + q * 3)
+                e_main := stream_pread_quiet(fd, ffi.offset(dst_ptr, sp.dst_off), q, sp.file_off)
+                e0 := wait_io_worker(h.st0, g0)
+                e1 := wait_io_worker(h.st1, g1)
+                e2 := wait_io_worker(h.st2, g2)
+                if e_main != 0 || e0 != 0 || e1 != 0 || e2 != 0 {
+                    >> errors.new("gpu_metal: parallel stream pread failed")
+                }
+                ->
+            }
+        }
+        if sp.byte_len >= MT_PREAD_MIN_BYTES {
+            $half := ((sp.byte_len / 2) / 16384) * 16384
+            if half < 16384 { half = sp.byte_len / 2 }
+            g0 := dispatch_io_worker(h.st0, fd, ffi.offset(dst_ptr, sp.dst_off + half), sp.byte_len - half, sp.file_off + half)
+            left_err := stream_pread_quiet(fd, ffi.offset(dst_ptr, sp.dst_off), half, sp.file_off)
+            right_err := wait_io_worker(h.st0, g0)
+            if left_err != 0 || right_err != 0 {
+                >> errors.new("gpu_metal: parallel stream pread failed")
+            }
+        } else {
+            stream_pread_exact(fd, ffi.offset(dst_ptr, sp.dst_off), sp.byte_len, sp.file_off) >>>
+        }
+    }
+    << 0
+}
+
+pub unsafe fn stream_load_layer_into_slot_mt(h &StreamIoHelper, fd int, plan &StreamLayerPlan, dst_ptr c_ptr) int {
+    << stream_load_spans_mt(h, fd, &plan.spans, dst_ptr) >>>
+}

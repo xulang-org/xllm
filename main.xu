@@ -277,6 +277,7 @@ struct Model {
     vocab []string
     vocab_map map[string]int
     bpe_merges map[string]int
+    source_path string
 }
 
 struct GgufMap {
@@ -330,9 +331,16 @@ fn compact_slice_str(cw &CompactWeights, idx int, off int, n int) string {
 
 fn open_mmap_into(path string, dst $&[]mmap.Mapping) bool {
     $mp := mmap.open(path) >>> (_) { << false }
-    _ := mp.advise_sequential() >>> (_) {
-        dst.push(mp)
-        << true
+    if mp.len() > 4 * 1024 * 1024 * 1024 {
+        _ := mp.advise_random() >>> (_) {
+            dst.push(mp)
+            << true
+        }
+    } else {
+        _ := mp.advise_sequential() >>> (_) {
+            dst.push(mp)
+            << true
+        }
     }
     dst.push(mp)
     << true
@@ -1693,7 +1701,8 @@ fn load_model_safetensors(data &string, ctx_limit int) Model {
         ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
         ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
         layer_output_scale: []f32{},
-        vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{}
+        vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{},
+        source_path: ""
     }
 }
 
@@ -1816,7 +1825,8 @@ fn load_model_safetensors_mmap(maps_in []mmap.Mapping, ctx_limit int) Model {
         ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
         ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
         layer_output_scale: []f32{},
-        vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{}
+        vocab: []string{}, vocab_map: map[string]int{}, bpe_merges: map[string]int{},
+        source_path: ""
     }
 }
 
@@ -3291,7 +3301,8 @@ fn load_model_gguf_file(f &os.File, gm &GgufMap, ctx_limit int, use_p4 bool) Mod
         ple_tok_embd_off: ple_tok_embd_off, ple_model_proj_off: ple_model_proj_off, ple_proj_norm: ple_proj_norm,
         ple_inp_gate_off: ple_inp_gate_off, ple_proj_off: ple_proj_off, ple_post_norm: ple_post_norm,
         layer_output_scale: layer_output_scale,
-        vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges
+        vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges,
+        source_path: ""
     }
 }
 
@@ -3357,6 +3368,10 @@ fn hf_ensure_shard_loaded(dir &string, shard_name &string,
     shards.push(~sh)
     file_to_idx[(*shard_name) + ""] = idx
     << idx
+}
+
+fn advise_dontneed_quiet(mp &mmap.Mapping, n int) {
+    _ := mp.advise_dontneed(0, n) >>> (_) { << }
 }
 
 fn hf_find_tensor(dir &string, has_index bool, weight_map &map[string]string,
@@ -3932,7 +3947,8 @@ fn load_model_hf_dir(dir &string, cfg_text &string, ctx_limit int) Model {
         ple_tok_embd_off: 0, ple_model_proj_off: 0, ple_proj_norm: []f32{},
         ple_inp_gate_off: []int{}, ple_proj_off: []int{}, ple_post_norm: [][]f32{},
         layer_output_scale: []f32{},
-        vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges
+        vocab: vocab, vocab_map: vocab_map, bpe_merges: bpe_merges,
+        source_path: ""
     }
 }
 
@@ -3964,6 +3980,7 @@ fn load_model(path string, ctx_limit int, use_p4 bool) Model {
         }
         _ := f.close() >>>
         m.compact_weights.mappings = maps
+        m.source_path = path_copy
         << m
     }
     _ := f.close() >>>
@@ -7163,11 +7180,14 @@ fn forward_prefill_batch(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
     cfg := &m.cfg
     if m.metal.active && m.metal.n_gpu_layers == cfg.n_layers && m.metal.has_lm_head {
         use_cpu_emb := !m.metal.has_embed
+        $chunk_lim := m.metal.batch_cap()
+        if chunk_lim <= 0 || chunk_lim > 256 { chunk_lim = 256 }
+        if use_cpu_emb && chunk_lim > PREFILL_CHUNK { chunk_lim = PREFILL_CHUNK }
         $last_tok := 0
         $off := 0
         while off < tokens.len {
             $count := tokens.len - off
-            if count > 64 { count = 64 }
+            if count > chunk_lim { count = chunk_lim }
             is_last := off + count == tokens.len
             if use_cpu_emb {
                 for t in 0:count {
@@ -7336,6 +7356,30 @@ fn run_single_request(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
     $tokens := []int{}
     $lbits := []int{}
     if prompt.len <= 0 || max_gen <= 0 {
+        << ClientResult{req_id: 0, tokens: tokens, logit_bits: lbits}
+    }
+    gpu_full := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head
+    $empty_logits := []f32{}
+    if gpu_full {
+        first_tok := forward_prefill_batch(m, kv, row_cache, x, xb, xb2, q, k, v, hb, hb2, $&empty_logits, xq, xs, 0, prompt, 0, use_q8_act, true) >>> (err) {
+            kv_free_slot(kv, 0)
+            >> err
+        }
+        tokens.push(first_tok)
+        lbits.push(m.metal.last_argmax_logit_bits())
+        $cur_tok := first_tok
+        $pos := prompt.len
+        for _ in 1:max_gen {
+            next_tok := forward_token(m, kv, x, xb, xb2, q, k, v, hb, hb2, $&empty_logits, xq, xs, 0, cur_tok, pos, use_q8_act) >>> (err) {
+                kv_free_slot(kv, 0)
+                >> err
+            }
+            pos += 1
+            tokens.push(next_tok)
+            lbits.push(m.metal.last_argmax_logit_bits())
+            cur_tok = next_tok
+        }
+        kv_free_slot(kv, 0)
         << ClientResult{req_id: 0, tokens: tokens, logit_bits: lbits}
     }
     first_tok := forward_prefill_batch(m, kv, row_cache, x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs, 0, prompt, 0, use_q8_act, true) >>> (err) {
@@ -7606,10 +7650,19 @@ fn run_continuous_batch(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
         }
         use_decode_batch := decode_count > 1
         if use_decode_batch {
-            _ := forward_decode_batch(m, kv, row_cache, &decode_inputs, decode_count, $&predictions,
-                                      x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs) >>> (err) {
-                for fs in 0:active_limit { kv_free_slot(kv, fs) }
-                >> err
+            if gpu_batch {
+                $empty_logits := []f32{}
+                _ := forward_decode_batch(m, kv, row_cache, &decode_inputs, decode_count, $&predictions,
+                                          x, xb, xb2, q, k, v, hb, hb2, $&empty_logits, xq, xs) >>> (err) {
+                    for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                    >> err
+                }
+            } else {
+                _ := forward_decode_batch(m, kv, row_cache, &decode_inputs, decode_count, $&predictions,
+                                          x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs) >>> (err) {
+                    for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                    >> err
+                }
             }
         }
 
@@ -7620,23 +7673,47 @@ fn run_continuous_batch(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
             $token := 0
             $logit_bits := 0
             if pos == 0 {
-                token = forward_prefill_batch(m, kv, row_cache, x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs, s, &slot_prompts[s], 0, use_q8_act, true) >>> (err) {
-                    for fs in 0:active_limit { kv_free_slot(kv, fs) }
-                    >> err
+                if gpu_batch {
+                    $empty_logits := []f32{}
+                    tok_g := forward_prefill_batch(m, kv, row_cache, x, xb, xb2, q, k, v, hb, hb2, $&empty_logits, xq, xs, s, &slot_prompts[s], 0, use_q8_act, true) >>> (err) {
+                        for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                        >> err
+                    }
+                    token = tok_g
+                    slot_pos[s] = plen
+                    logit_bits = m.metal.last_argmax_logit_bits()
+                } else {
+                    tok_c := forward_prefill_batch(m, kv, row_cache, x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs, s, &slot_prompts[s], 0, use_q8_act, true) >>> (err) {
+                        for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                        >> err
+                    }
+                    token = tok_c
+                    slot_pos[s] = plen
+                    logit_bits = bits(logits[token])
                 }
-                slot_pos[s] = plen
-                logit_bits = bits(logits[token])
             } else if use_decode_batch {
                 token = predictions[s].token
                 logit_bits = predictions[s].logit_bits
                 slot_pos[s] = pos + 1
             } else {
-                token = forward_token(m, kv, x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs, s, slot_cur_tok[s], pos, use_q8_act) >>> (err) {
-                    for fs in 0:active_limit { kv_free_slot(kv, fs) }
-                    >> err
+                if gpu_batch {
+                    $empty_logits := []f32{}
+                    tok_g := forward_token(m, kv, x, xb, xb2, q, k, v, hb, hb2, $&empty_logits, xq, xs, s, slot_cur_tok[s], pos, use_q8_act) >>> (err) {
+                        for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                        >> err
+                    }
+                    token = tok_g
+                    slot_pos[s] = pos + 1
+                    logit_bits = m.metal.last_argmax_logit_bits()
+                } else {
+                    tok_c := forward_token(m, kv, x, xb, xb2, q, k, v, hb, hb2, logits, xq, xs, s, slot_cur_tok[s], pos, use_q8_act) >>> (err) {
+                        for fs in 0:active_limit { kv_free_slot(kv, fs) }
+                        >> err
+                    }
+                    token = tok_c
+                    slot_pos[s] = pos + 1
+                    logit_bits = bits(logits[token])
                 }
-                slot_pos[s] = pos + 1
-                logit_bits = bits(logits[token])
             }
 
             step_idx := slot_gen[s]
@@ -8315,11 +8392,21 @@ fn run_generation_core(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
     if max_stop_len > 1 { stop_pad = max_stop_len - 1 }
     $finish_reason := "length"
     $decode_ns := 0
+    pure_greedy := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head && n_img_tokens == 0 && !gbnf_gr.active && temp_milli == 0 && repeat_penalty_milli == 1000 && presence_penalty_milli == 0 && frequency_penalty_milli == 0
+    $empty_logits := []f32{}
+    $pref_tok := 0
     t_pref := time.now()
     if n_img_tokens > 0 || history.len > 0 {
-        _ := prefill_multimodal_segments(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, text_chunks, img_list, true, true) >>> (err) {
-            kv_free_slot(kv, 0)
-            >> err
+        if pure_greedy {
+            pref_tok = prefill_multimodal_segments(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, $&empty_logits, sxq, sxs, 0, text_chunks, img_list, true, true) >>> (err) {
+                kv_free_slot(kv, 0)
+                >> err
+            }
+        } else {
+            pref_tok = prefill_multimodal_segments(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, text_chunks, img_list, true, true) >>> (err) {
+                kv_free_slot(kv, 0)
+                >> err
+            }
         }
     }
     pref_ns := time.since(t_pref)
@@ -8339,8 +8426,13 @@ fn run_generation_core(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
     }
 
     if max_tokens > 0 {
-        if gbnf_gr.active { gbnf.apply_logit_mask_cached(slogits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
-        next0 := sample_token(slogits, m.cfg.vocab_size, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+        $next0 := 0
+        if pure_greedy && history.len > 0 {
+            next0 = pref_tok
+        } else {
+            if gbnf_gr.active { gbnf.apply_logit_mask_cached(slogits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
+            next0 = sample_token(slogits, m.cfg.vocab_size, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+        }
         if !ignore_eos && is_eos_token(m, next0) {
             finish_reason = "stop"
         } else {
@@ -8377,17 +8469,30 @@ fn run_generation_core(m &Model, kv $&PagedKvCache, row_cache $&[]ForwardRow,
                         finish_reason = "length"
                         <-
                     }
-                    _ := forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
-                        kv_free_slot(kv, 0)
-                        if is_stream {
-                            stream_ch <- "data: [DONE]\n\n"
-                            stream_ch <- ""
+                    $next_tok := 0
+                    if pure_greedy {
+                        next_tok = forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, $&empty_logits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
+                            kv_free_slot(kv, 0)
+                            if is_stream {
+                                stream_ch <- "data: [DONE]\n\n"
+                                stream_ch <- ""
+                            }
+                            >> err
                         }
-                        >> err
+                        pos += 1
+                    } else {
+                        _ := forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
+                            kv_free_slot(kv, 0)
+                            if is_stream {
+                                stream_ch <- "data: [DONE]\n\n"
+                                stream_ch <- ""
+                            }
+                            >> err
+                        }
+                        pos += 1
+                        if gbnf_gr.active { gbnf.apply_logit_mask_cached(slogits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
+                        next_tok = sample_token(slogits, m.cfg.vocab_size, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
                     }
-                    pos += 1
-                    if gbnf_gr.active { gbnf.apply_logit_mask_cached(slogits, 0, &m.gbnf_vocab, gbnf_gr, &gst, $&gcache) }
-                    next_tok := sample_token(slogits, m.cfg.vocab_size, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
                     if !ignore_eos && is_eos_token(m, next_tok) {
                         finish_reason = "stop"
                         <-
@@ -10931,25 +11036,49 @@ fn run_serve_scheduler(req_ch chan ServeRequest, model &Model, model_id &string,
         }
 
         gpu_batch := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head
-        if decode_slots.len > 1 && ((xu_target_arch() == ARCH_ARM64 && model.layers_p4) || gpu_batch) && slogits.len >= decode_slots.len * vocab {
-            batch_ok := try_serve_decode_batch(model, kv, row_cache, &decode_slots, &decode_inputs,
-                                               $&predictions, sx, sxb, sxb2, sq, sk, sv, shb, shb2,
-                                               slogits, sxq, sxs, $&slot_active, $&active_count,
-                                               $&slot_cached_len, &slot_is_stream, &slot_streams,
-                                               &slot_replies)
+        $all_greedy := true
+        for ti in 0:decode_slots.len {
+            gs := decode_slots[ti]
+            if slot_temp[gs] > 0 || slot_rep[gs] != 1000 || slot_pres[gs] != 0 || slot_freq[gs] != 0 || slot_bias_ids[gs].len > 0 || slot_json_mode[gs] || slot_grammar[gs].active || slot_want_lp[gs] {
+                all_greedy = false
+                <-
+            }
+        }
+        gpu_greedy_batch := gpu_batch && all_greedy && decode_slots.len <= model.metal.kv_slots() && decode_slots.len <= 64
+        if decode_slots.len > 1 && (((xu_target_arch() == ARCH_ARM64 && model.layers_p4) || gpu_batch) && slogits.len >= decode_slots.len * vocab || gpu_greedy_batch) {
+            $empty_logits := []f32{}
+            $batch_ok := false
+            if gpu_greedy_batch {
+                batch_ok = try_serve_decode_batch(model, kv, row_cache, &decode_slots, &decode_inputs,
+                                                  $&predictions, sx, sxb, sxb2, sq, sk, sv, shb, shb2,
+                                                  $&empty_logits, sxq, sxs, $&slot_active, $&active_count,
+                                                  $&slot_cached_len, &slot_is_stream, &slot_streams,
+                                                  &slot_replies)
+            } else {
+                batch_ok = try_serve_decode_batch(model, kv, row_cache, &decode_slots, &decode_inputs,
+                                                  $&predictions, sx, sxb, sxb2, sq, sk, sv, shb, shb2,
+                                                  slogits, sxq, sxs, $&slot_active, $&active_count,
+                                                  $&slot_cached_len, &slot_is_stream, &slot_streams,
+                                                  &slot_replies)
+            }
             if batch_ok {
                 for ti in 0:decode_slots.len {
                     s := decode_slots[ti]
                     slot_pos[s] += 1
-                    log_off := ti * vocab
-                    if slot_bias_ids[s].len > 0 { apply_logit_bias(slogits, log_off, vocab, &slot_bias_ids[s], &slot_bias_vals[s]) }
-                    if slot_json_mode[s] { apply_json_logit_mask(slogits, log_off, model, slot_json_started[s]) }
-                    if slot_grammar[s].active { gbnf.apply_logit_mask_cached(slogits, log_off, &model.gbnf_vocab, &slot_grammar[s], &slot_gstate[s], $&serve_gcache) }
                     $lp_vec := []f32{}
-                    if slot_want_lp[s] { lp_vec = compute_logprobs_vec(slogits, log_off, vocab) }
-                    $rng := slot_rng[s]
-                    nxt := sample_token_at(slogits, log_off, vocab, &slot_history[s], slot_temp[s], slot_topk[s], slot_topp[s], slot_minp[s], slot_rep[s], slot_pres[s], slot_freq[s], $&rng)
-                    slot_rng[s] = rng
+                    $nxt := 0
+                    if gpu_greedy_batch {
+                        nxt = predictions[s].token
+                    } else {
+                        log_off := ti * vocab
+                        if slot_bias_ids[s].len > 0 { apply_logit_bias(slogits, log_off, vocab, &slot_bias_ids[s], &slot_bias_vals[s]) }
+                        if slot_json_mode[s] { apply_json_logit_mask(slogits, log_off, model, slot_json_started[s]) }
+                        if slot_grammar[s].active { gbnf.apply_logit_mask_cached(slogits, log_off, &model.gbnf_vocab, &slot_grammar[s], &slot_gstate[s], $&serve_gcache) }
+                        if slot_want_lp[s] { lp_vec = compute_logprobs_vec(slogits, log_off, vocab) }
+                        $rng := slot_rng[s]
+                        nxt = sample_token_at(slogits, log_off, vocab, &slot_history[s], slot_temp[s], slot_topk[s], slot_topp[s], slot_minp[s], slot_rep[s], slot_pres[s], slot_freq[s], $&rng)
+                        slot_rng[s] = rng
+                    }
                     $cur_t := slot_cur_tok[s]
                     $gcnt := slot_gen[s]
                     $em_len := slot_emitted_len[s]
@@ -12889,17 +13018,64 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
     t_dim := m.cfg.dim
     $row_x := alloc_zeros(t_dim)
     $row_xb2 := alloc_zeros(t_dim)
+    target_metal_full := m.metal.active && m.metal.n_gpu_layers == m.cfg.n_layers && m.metal.has_lm_head
+    draft_metal_full := d.metal.active && d.metal.n_gpu_layers == d.cfg.n_layers && d.metal.has_lm_head
+    pure_greedy := temp_milli == 0 && repeat_penalty_milli == 1000 && presence_penalty_milli == 0 && frequency_penalty_milli == 0
+    $empty_logits := []f32{}
+    $vlogits := []f32{}
+    $vtoks := []int{}
+    $v_out_toks := []int{}
+    if target_metal_full {
+        $vcnt_cap := draft_k + 1
+        if vcnt_cap < 2 { vcnt_cap = 2 }
+        if vcnt_cap > PREFILL_CHUNK { vcnt_cap = PREFILL_CHUNK }
+        v_out_toks.resize_zero(vcnt_cap)
+        if !pure_greedy {
+            vlogits = alloc_zeros(vcnt_cap * t_vocab)
+        }
+    }
 
     t_pref := time.now()
-    _ := forward_prefill_batch(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, prompt_ids, 0, true, true) >>> (err) {
-        kv_free_slot(kv, 0)
-        kv_free_slot(dkv, 0)
-        >> err
+    $d_pref_async := false
+    $d_ap := gpu_metal.empty_async_prefill()
+    if d.metal.can_async_prefill_no_logits() && prompt_ids.len > 0 && prompt_ids.len <= 256 {
+        $ap := d.metal.submit_prefill_no_logits(0, prompt_ids, 0, prompt_ids.len, 0) >>> (err) {
+            kv_free_slot(kv, 0)
+            kv_free_slot(dkv, 0)
+            >> err
+        }
+        d_ap = ap
+        d_pref_async = true
     }
-    _ := forward_prefill_batch(d, dkv, drow_cache, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, prompt_ids, 0, true, false) >>> (err) {
-        kv_free_slot(kv, 0)
-        kv_free_slot(dkv, 0)
-        >> err
+    $pref_tok := 0
+    if target_metal_full && pure_greedy {
+        pref_tok = forward_prefill_batch(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, $&empty_logits, sxq, sxs, 0, prompt_ids, 0, true, true) >>> (err) {
+            if d_pref_async { d_ap.close_quiet() }
+            kv_free_slot(kv, 0)
+            kv_free_slot(dkv, 0)
+            >> err
+        }
+    } else {
+        pref_tok = forward_prefill_batch(m, kv, row_cache, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, prompt_ids, 0, true, true) >>> (err) {
+            if d_pref_async { d_ap.close_quiet() }
+            kv_free_slot(kv, 0)
+            kv_free_slot(dkv, 0)
+            >> err
+        }
+    }
+    if d_pref_async {
+        d_ap.wait() >>> (err) {
+            d_ap.close_quiet()
+            kv_free_slot(kv, 0)
+            kv_free_slot(dkv, 0)
+            >> err
+        }
+    } else {
+        _ := forward_prefill_batch(d, dkv, drow_cache, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, prompt_ids, 0, true, false) >>> (err) {
+            kv_free_slot(kv, 0)
+            kv_free_slot(dkv, 0)
+            >> err
+        }
     }
     pref_ns := time.since(t_pref)
 
@@ -12908,7 +13084,9 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
     if d.cfg.max_seq_len < max_ctx { max_ctx = d.cfg.max_seq_len }
     if max_tokens > 0 {
         $next0 := 0
-        if temp_milli > 0 {
+        if target_metal_full && pure_greedy {
+            next0 = pref_tok
+        } else if temp_milli > 0 {
             tp0 := spec_softmax_temp(slogits, t_vocab, temp_milli)
             next0 = spec_sample_probs(&tp0, spec_lcg_u01($&rng))
         } else {
@@ -12927,6 +13105,8 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                 println("token:0:" + str(next0) + ":" + p0)
                 $cur_tok := next0
                 $stopped := false
+                $has_pending_draft_tok := false
+                $pending_draft_tok := 0
                 t_dec := time.now()
                 while !stopped && out_ids.len < max_tokens && pos < max_ctx {
                     $k_rem := max_tokens - out_ids.len
@@ -12936,17 +13116,26 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                     if k > PREFILL_CHUNK - 1 { k = PREFILL_CHUNK - 1 }
                     if pos + k + 1 > max_ctx { k = max_ctx - pos - 1 }
                     if k <= 0 {
-                        _ := forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
-                            kv_free_slot(kv, 0)
-                            kv_free_slot(dkv, 0)
-                            >> err
-                        }
+                        has_pending_draft_tok = false
                         $nt := 0
-                        if temp_milli > 0 {
-                            tp := spec_softmax_temp(slogits, t_vocab, temp_milli)
-                            nt = spec_sample_probs(&tp, spec_lcg_u01($&rng))
+                        if target_metal_full && pure_greedy {
+                            nt = forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, $&empty_logits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
+                                kv_free_slot(kv, 0)
+                                kv_free_slot(dkv, 0)
+                                >> err
+                            }
                         } else {
-                            nt = sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                            _ := forward_token(m, kv, sx, sxb, sxb2, sq, sk, sv, shb, shb2, slogits, sxq, sxs, 0, cur_tok, pos, true) >>> (err) {
+                                kv_free_slot(kv, 0)
+                                kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                            if temp_milli > 0 {
+                                tp := spec_softmax_temp(slogits, t_vocab, temp_milli)
+                                nt = spec_sample_probs(&tp, spec_lcg_u01($&rng))
+                            } else {
+                                nt = sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                            }
                         }
                         if !ignore_eos && is_eos_token(m, nt) {
                             finish_reason = "stop"
@@ -12967,21 +13156,39 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                     $d_cur := cur_tok
                     $d_hist := spec_copy_ints(&history)
                     for step in 0:k {
-                        _ := forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, d_cur, pos + step, true) >>> (err) {
-                            kv_free_slot(kv, 0)
-                            kv_free_slot(dkv, 0)
-                            >> err
+                        $ct := 0
+                        if draft_metal_full && pure_greedy {
+                            if step == 0 && has_pending_draft_tok {
+                                two_toks := [pending_draft_tok, d_cur]
+                                has_pending_draft_tok = false
+                                ct = forward_prefill_batch(d, dkv, drow_cache, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, $&empty_logits, dxq, dxs, 0, &two_toks, pos - 1, true, true) >>> (err) {
+                                    kv_free_slot(kv, 0)
+                                    kv_free_slot(dkv, 0)
+                                    >> err
+                                }
+                            } else {
+                                ct = forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, $&empty_logits, dxq, dxs, 0, d_cur, pos + step, true) >>> (err) {
+                                    kv_free_slot(kv, 0)
+                                    kv_free_slot(dkv, 0)
+                                    >> err
+                                }
+                            }
+                        } else {
+                            _ := forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, d_cur, pos + step, true) >>> (err) {
+                                kv_free_slot(kv, 0)
+                                kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                            if temp_milli > 0 {
+                                dp := spec_softmax_temp(dlogits, t_vocab, temp_milli)
+                                ct = spec_sample_probs(&dp, spec_lcg_u01($&rng))
+                                d_probs.push(~dp)
+                            } else {
+                                ct = sample_token(dlogits, t_vocab, &d_hist, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                            }
                         }
                         if d.is_mamba {
                             d_ssm_snaps.push(kv_snapshot_ssm_slot(dkv, 0))
-                        }
-                        $ct := 0
-                        if temp_milli > 0 {
-                            dp := spec_softmax_temp(dlogits, t_vocab, temp_milli)
-                            ct = spec_sample_probs(&dp, spec_lcg_u01($&rng))
-                            d_probs.push(~dp)
-                        } else {
-                            ct = sample_token(dlogits, t_vocab, &d_hist, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
                         }
                         cands.push(ct)
                         d_hist.push(ct)
@@ -12992,27 +13199,58 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                     // 2. Target parallel verification over [cur_tok, cands...]
                     vcnt := k + 1
                     $t_ssm_pre := SsmSlotSnapshot{conv: []f32{}, state: []f32{}}
-                    if m.is_mamba {
-                        t_ssm_pre = kv_snapshot_ssm_slot(kv, 0)
-                    }
-                    _ := load_embed_row(m, cur_tok, sx, 0) >>>
-                    row_cache[0] = prepare_forward_row(kv, 0, pos) >>> (err) {
-                        kv_free_slot(kv, 0)
-                        kv_free_slot(dkv, 0)
-                        >> err
-                    }
-                    for j in 0:k {
-                        _ := load_embed_row(m, cands[j], sx, (j + 1) * t_dim) >>>
-                        row_cache[j + 1] = prepare_forward_row(kv, 0, pos + j + 1) >>> (err) {
+                    if target_metal_full {
+                        vtoks = []int{}
+                        vtoks.reserve(vcnt)
+                        vtoks.push(cur_tok)
+                        for j in 0:k { vtoks.push(cands[j]) }
+                        use_cpu_emb := !m.metal.has_embed
+                        if use_cpu_emb {
+                            _ := load_embed_row(m, cur_tok, sx, 0) >>>
+                            for j in 0:k {
+                                _ := load_embed_row(m, cands[j], sx, (j + 1) * t_dim) >>>
+                            }
+                        }
+                        if vlogits.len < vcnt * t_vocab && !pure_greedy {
+                            vlogits = alloc_zeros(vcnt * t_vocab)
+                        }
+                        if v_out_toks.len < vcnt {
+                            v_out_toks.resize_zero(vcnt)
+                        }
+                        unsafe {
+                            $vlog_p := ffi.null()
+                            if !pure_greedy && vlogits.len >= vcnt * t_vocab {
+                                vlog_p = ffi.f32_mut_ptr($&vlogits)
+                            }
+                            _ := m.metal.forward_verify_batch(0, &vtoks, pos, use_cpu_emb, ffi.f32_ptr(sx), vlog_p, !pure_greedy, $&v_out_toks) >>> (err) {
+                                kv_free_slot(kv, 0)
+                                kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                        }
+                    } else {
+                        if m.is_mamba {
+                            t_ssm_pre = kv_snapshot_ssm_slot(kv, 0)
+                        }
+                        _ := load_embed_row(m, cur_tok, sx, 0) >>>
+                        row_cache[0] = prepare_forward_row(kv, 0, pos) >>> (err) {
                             kv_free_slot(kv, 0)
                             kv_free_slot(dkv, 0)
                             >> err
                         }
-                    }
-                    _ := forward_rows(m, kv, row_cache, vcnt, 0, vcnt, true, true, sx, sxb, sxb2, sq, sk, sv, shb, shb2, sxq, sxs) >>> (err) {
-                        kv_free_slot(kv, 0)
-                        kv_free_slot(dkv, 0)
-                        >> err
+                        for j in 0:k {
+                            _ := load_embed_row(m, cands[j], sx, (j + 1) * t_dim) >>>
+                            row_cache[j + 1] = prepare_forward_row(kv, 0, pos + j + 1) >>> (err) {
+                                kv_free_slot(kv, 0)
+                                kv_free_slot(dkv, 0)
+                                >> err
+                            }
+                        }
+                        _ := forward_rows(m, kv, row_cache, vcnt, 0, vcnt, true, true, sx, sxb, sxb2, sq, sk, sv, shb, shb2, sxq, sxs) >>> (err) {
+                            kv_free_slot(kv, 0)
+                            kv_free_slot(dkv, 0)
+                            >> err
+                        }
                     }
 
                     // 3. Accept/reject token-by-token
@@ -13020,40 +13258,56 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                     $rejected := false
                     $next_cur := cur_tok
                     for j in 0:k {
-                        _ := spec_project_row_logits(m, sx, sxb, sxb2, $&row_x, $&row_xb2, sxq, sxs, slogits, j) >>>
                         $emit_tok := cands[j]
                         $acc_ok := false
-                        if temp_milli > 0 {
-                            tp := spec_softmax_temp(slogits, t_vocab, temp_milli)
-                            pt_c := tp[emit_tok]
-                            pd_c := d_probs[j][emit_tok]
-                            if pd_c <= 0.0 || spec_lcg_u01($&rng) * pd_c >= pt_c {
-                                $res := []f64{}
-                                res.reserve(t_vocab)
-                                $rsum := 0.0
-                                for vi in 0:t_vocab {
-                                    $df := tp[vi] - d_probs[j][vi]
-                                    if df < 0.0 { df = 0.0 }
-                                    res.push(df)
-                                    rsum += df
-                                }
-                                if rsum > 0.0 {
-                                    for vi in 0:t_vocab { res[vi] = res[vi] / rsum }
-                                    emit_tok = spec_sample_probs(&res, spec_lcg_u01($&rng))
-                                } else {
-                                    emit_tok = argmax(slogits, t_vocab)
-                                }
-                                rejected = true
-                            } else {
-                                acc_ok = true
-                            }
-                        } else {
-                            t_tok := sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                        if target_metal_full && pure_greedy {
+                            t_tok := v_out_toks[j]
                             if t_tok == emit_tok {
                                 acc_ok = true
                             } else {
                                 emit_tok = t_tok
                                 rejected = true
+                            }
+                        } else {
+                            if target_metal_full {
+                                unsafe {
+                                    ffi.memcpy(ffi.f32_mut_ptr(slogits), ffi.offset(ffi.f32_ptr(&vlogits), j * t_vocab * 4), t_vocab * 4)
+                                }
+                            } else {
+                                _ := spec_project_row_logits(m, sx, sxb, sxb2, $&row_x, $&row_xb2, sxq, sxs, slogits, j) >>>
+                            }
+                            if temp_milli > 0 {
+                                tp := spec_softmax_temp(slogits, t_vocab, temp_milli)
+                                pt_c := tp[emit_tok]
+                                pd_c := d_probs[j][emit_tok]
+                                if pd_c <= 0.0 || spec_lcg_u01($&rng) * pd_c >= pt_c {
+                                    $res := []f64{}
+                                    res.reserve(t_vocab)
+                                    $rsum := 0.0
+                                    for vi in 0:t_vocab {
+                                        $df := tp[vi] - d_probs[j][vi]
+                                        if df < 0.0 { df = 0.0 }
+                                        res.push(df)
+                                        rsum += df
+                                    }
+                                    if rsum > 0.0 {
+                                        for vi in 0:t_vocab { res[vi] = res[vi] / rsum }
+                                        emit_tok = spec_sample_probs(&res, spec_lcg_u01($&rng))
+                                    } else {
+                                        emit_tok = argmax(slogits, t_vocab)
+                                    }
+                                    rejected = true
+                                } else {
+                                    acc_ok = true
+                                }
+                            } else {
+                                t_tok := sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                                if t_tok == emit_tok {
+                                    acc_ok = true
+                                } else {
+                                    emit_tok = t_tok
+                                    rejected = true
+                                }
                             }
                         }
                         if acc_ok {
@@ -13081,13 +13335,23 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
 
                     // 4. Optional bonus token if all k drafted tokens were accepted
                     if !rejected && !stopped && accepted == k && out_ids.len < max_tokens {
-                        _ := spec_project_row_logits(m, sx, sxb, sxb2, $&row_x, $&row_xb2, sxq, sxs, slogits, k) >>>
                         $bt := 0
-                        if temp_milli > 0 {
-                            tp_b := spec_softmax_temp(slogits, t_vocab, temp_milli)
-                            bt = spec_sample_probs(&tp_b, spec_lcg_u01($&rng))
+                        if target_metal_full && pure_greedy {
+                            bt = v_out_toks[k]
                         } else {
-                            bt = sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                            if target_metal_full {
+                                unsafe {
+                                    ffi.memcpy(ffi.f32_mut_ptr(slogits), ffi.offset(ffi.f32_ptr(&vlogits), k * t_vocab * 4), t_vocab * 4)
+                                }
+                            } else {
+                                _ := spec_project_row_logits(m, sx, sxb, sxb2, $&row_x, $&row_xb2, sxq, sxs, slogits, k) >>>
+                            }
+                            if temp_milli > 0 {
+                                tp_b := spec_softmax_temp(slogits, t_vocab, temp_milli)
+                                bt = spec_sample_probs(&tp_b, spec_lcg_u01($&rng))
+                            } else {
+                                bt = sample_token(slogits, t_vocab, &history, temp_milli, top_k, top_p_milli, min_p_milli, repeat_penalty_milli, presence_penalty_milli, frequency_penalty_milli, $&rng)
+                            }
                         }
                         if !ignore_eos && is_eos_token(m, bt) {
                             finish_reason = "stop"
@@ -13108,7 +13372,7 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
 
                     // 5. Synchronize target & draft KV (and Mamba SSM) caches to new_pos = pos + accepted + 1
                     new_pos := pos + accepted + 1
-                    if new_pos < pos + vcnt {
+                    if !target_metal_full && new_pos < pos + vcnt {
                         if m.is_mamba {
                             kv_truncate_slot(kv, 0, pos)
                             kv_restore_ssm_slot(kv, 0, &t_ssm_pre)
@@ -13130,18 +13394,29 @@ fn run_speculative_generation(m &Model, kv $&PagedKvCache, row_cache $&[]Forward
                     }
                     if !stopped {
                         if accepted < k {
-                            if new_pos < pos + k {
+                            if !draft_metal_full && new_pos < pos + k {
                                 kv_truncate_slot(dkv, 0, new_pos)
                             }
                             if d.is_mamba {
                                 kv_restore_ssm_slot(dkv, 0, &d_ssm_snaps[accepted])
                             }
                         } else {
-                            // Draft has processed pos..pos+k-1; ingest cands[k-1] at pos+k so dkv matches pos+k+1
-                            _ := forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, cands[k - 1], pos + k, true) >>> (err) {
-                                kv_free_slot(kv, 0)
-                                kv_free_slot(dkv, 0)
-                                >> err
+                            // Draft has processed pos..pos+k-1; defer cands[k-1] at pos+k to merge with next step=0 when pure_greedy Metal.
+                            if draft_metal_full && pure_greedy && !d.is_mamba {
+                                has_pending_draft_tok = true
+                                pending_draft_tok = cands[k - 1]
+                            } else if draft_metal_full && pure_greedy {
+                                _ := forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, $&empty_logits, dxq, dxs, 0, cands[k - 1], pos + k, true) >>> (err) {
+                                    kv_free_slot(kv, 0)
+                                    kv_free_slot(dkv, 0)
+                                    >> err
+                                }
+                            } else {
+                                _ := forward_token(d, dkv, dx, dxb, dxb2, dq, dk, dv, dhb, dhb2, dlogits, dxq, dxs, 0, cands[k - 1], pos + k, true) >>> (err) {
+                                    kv_free_slot(kv, 0)
+                                    kv_free_slot(dkv, 0)
+                                    >> err
+                                }
                             }
                         }
                     }
@@ -13239,13 +13514,158 @@ fn resolve_metal_binding(m &Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
     << gpu_metal.MatrixBinding{kind: gpu_metal.WK_F32, buf_idx: -1, off: off}
 }
 
-fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, kv_f16 bool) {
+fn metal_kind_from_compact(cw &CompactWeights, cidx int) int {
+    if cidx < 0 || cidx >= cw.kinds.len { << gpu_metal.WK_NONE }
+    kind := cw.kinds[cidx]
+    if kind == COMPACT_Q4_K { << gpu_metal.WK_Q4_K }
+    if kind == COMPACT_Q5_K { << gpu_metal.WK_Q5_K }
+    if kind == COMPACT_Q6_K { << gpu_metal.WK_Q6_K }
+    if kind == COMPACT_IQ3_S { << gpu_metal.WK_IQ3_S }
+    if is_compact_bf16(cw, cidx) { << gpu_metal.WK_BF16 }
+    << gpu_metal.WK_NONE
+}
+
+fn resolve_metal_stream_binding(m &Model, off int, is_q4 bool, is_q8 bool, is_p4 bool,
+                                buf_idx int, rel_off int) gpu_metal.MatrixBinding {
+    if off < 0 {
+        cidx := -1 - off
+        mk := metal_kind_from_compact(&m.compact_weights, cidx)
+        if mk < 0 || buf_idx < 0 || rel_off < 0 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: mk, buf_idx: buf_idx, off: rel_off}
+    }
+    if is_q4 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q4_0_P4K4, buf_idx: -1, off: off}
+    }
+    if is_q8 {
+        if !is_p4 { << gpu_metal.empty_binding() }
+        << gpu_metal.MatrixBinding{kind: gpu_metal.WK_Q8_0_P4K4, buf_idx: -1, off: off}
+    }
+    << gpu_metal.MatrixBinding{kind: gpu_metal.WK_F32, buf_idx: -1, off: off}
+}
+
+fn build_stream_plan_spans(cw &CompactWeights, cidxs &[]int,
+                           spans_out $&[]gpu_metal.StreamSpan, rel_out $&[]int) int {
+    $valid_cnt := 0
+    $min_start := 0
+    $max_end := 0
+    $sum_bytes := 0
+    for i in 0:cidxs.len {
+        rel_out.push(-1)
+        cidx := cidxs[i]
+        if cidx < 0 || cidx >= cw.raw_starts.len { -> }
+        if cw.raw_map_idx[cidx] != 0 { -> }
+        st := cw.raw_starts[cidx]
+        bl := cw.raw_byte_lens[cidx]
+        if bl <= 0 { -> }
+        if valid_cnt == 0 || st < min_start { min_start = st }
+        if valid_cnt == 0 || st + bl > max_end { max_end = st + bl }
+        sum_bytes += bl
+        valid_cnt += 1
+    }
+    if valid_cnt == 0 { << 0 }
+    span_bytes := max_end - min_start
+    if span_bytes <= sum_bytes + 4 * 1024 * 1024 {
+        $al_start := min_start
+        $al_end := max_end
+        if span_bytes >= 16384 && cw.mappings.len > 0 {
+            file_len := cw.mappings[0].len()
+            if file_len >= max_end {
+                al_start = (min_start / 16384) * 16384
+                al_end = ((max_end + 16383) / 16384) * 16384
+                if al_end > file_len { al_end = file_len }
+            }
+        }
+        al_bytes := al_end - al_start
+        spans_out.push(gpu_metal.StreamSpan{file_off: al_start, byte_len: al_bytes, dst_off: 0})
+        for i in 0:cidxs.len {
+            cidx := cidxs[i]
+            if cidx >= 0 && cidx < cw.raw_starts.len && cw.raw_map_idx[cidx] == 0 && cw.raw_byte_lens[cidx] > 0 {
+                rel_out[i] = cw.raw_starts[cidx] - al_start
+            }
+        }
+        << al_bytes
+    }
+    $cur_off := 0
+    for i in 0:cidxs.len {
+        cidx := cidxs[i]
+        if cidx < 0 || cidx >= cw.raw_starts.len || cw.raw_map_idx[cidx] != 0 || cw.raw_byte_lens[cidx] <= 0 { -> }
+        cur_off = ((cur_off + 63) / 64) * 64
+        bl := cw.raw_byte_lens[cidx]
+        spans_out.push(gpu_metal.StreamSpan{file_off: cw.raw_starts[cidx], byte_len: bl, dst_off: cur_off})
+        rel_out[i] = cur_off
+        cur_off += bl
+    }
+    << cur_off
+}
+
+fn compact_tensor_bytes(cw &CompactWeights, off int) int {
+    if off >= 0 { << 0 }
+    cidx := -1 - off
+    if cidx < 0 || cidx >= cw.raw_byte_lens.len { << 0 }
+    << cw.raw_byte_lens[cidx]
+}
+
+fn push_compact_span(cw &CompactWeights, off int, offs $&[]int, lens $&[]int) {
+    if off >= 0 { << }
+    cidx := -1 - off
+    if cidx < 0 || cidx >= cw.raw_starts.len || cw.raw_map_idx[cidx] != 0 || cw.raw_byte_lens[cidx] <= 0 { << }
+    offs.push(cw.raw_starts[cidx])
+    lens.push(cw.raw_byte_lens[cidx])
+}
+
+fn sort_merge_spans(in_offs &[]int, in_lens &[]int, gap_lim int, out_offs $&[]int, out_lens $&[]int) {
+    $n := in_offs.len
+    if n <= 0 { << }
+    $ord_o := []int{}
+    $ord_l := []int{}
+    for i in 0:n {
+        ord_o.push(in_offs[i])
+        ord_l.push(in_lens[i])
+    }
+    for i in 1:n {
+        ko := ord_o[i]
+        kl := ord_l[i]
+        $j := i - 1
+        while j >= 0 && ord_o[j] > ko {
+            ord_o[j + 1] = ord_o[j]
+            ord_l[j + 1] = ord_l[j]
+            j -= 1
+        }
+        ord_o[j + 1] = ko
+        ord_l[j + 1] = kl
+    }
+    $cur_s := ord_o[0]
+    $cur_e := ord_o[0] + ord_l[0]
+    for i in 1:n {
+        ns := ord_o[i]
+        ne := ns + ord_l[i]
+        if ns <= cur_e + gap_lim {
+            if ne > cur_e { cur_e = ne }
+        } else {
+            out_offs.push(cur_s)
+            out_lens.push(cur_e - cur_s)
+            cur_s = ns
+            cur_e = ne
+        }
+    }
+    out_offs.push(cur_s)
+    out_lens.push(cur_e - cur_s)
+}
+
+fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, kv_f16 bool,
+                    mem_budget_mib int, auto_budget_mib int, stream_resident_arg int, logit_rows int,
+                    moe_cache_slots_arg int, has_concurrent_stream bool) {
     if gpu_layers_arg == 0 { << }
     $ngl := gpu_layers_arg
     if ngl < 0 || ngl > m.cfg.n_layers { ngl = m.cfg.n_layers }
     if ngl <= 0 { << }
-    if m.is_moe || m.is_mla || m.is_mamba || m.lora.active || m.cfg.head_dim <= 0 || m.cfg.head_dim > 512 || m.cfg.n_kv_heads <= 0 || (m.cfg.n_heads % m.cfg.n_kv_heads) != 0 {
+    if m.is_mla || m.is_mamba || m.lora.active || m.cfg.head_dim <= 0 || m.cfg.head_dim > 512 || m.cfg.n_kv_heads <= 0 || (m.cfg.n_heads % m.cfg.n_kv_heads) != 0 {
         eprintln("gpu_metal: unsupported model config, falling back to CPU")
+        <<
+    }
+    if m.is_moe && (m.cfg.expert_count <= 0 || m.cfg.expert_used_count <= 0 || m.moe_layer.len < ngl) {
+        eprintln("gpu_metal: unsupported MoE config, falling back to CPU")
         <<
     }
     if m.cfg.is_gemma4 {
@@ -13269,15 +13689,46 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
     for l in 0:ngl {
         has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
         k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+        is_moe_l := m.is_moe && m.moe_layer[l]
         if resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
            (has_kv_l && resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
            (has_kv_l && !k_eq_v_l && resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0) ||
-           resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
-           resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
-           resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
-           resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
-            eprintln("gpu_metal: unsupported layer weight quantization, falling back to CPU")
+           resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+            eprintln("gpu_metal: unsupported layer attention weight quantization, falling back to CPU")
             <<
+        }
+        if is_moe_l {
+            if resolve_metal_binding(m, m.moe_gate_inp_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported MoE gate weight quantization, falling back to CPU")
+                <<
+            }
+            for ei in 0:m.cfg.expert_count {
+                if resolve_metal_binding(m, m.moe_w1_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_w2_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_w3_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE expert weight quantization, falling back to CPU")
+                    <<
+                }
+            }
+            if m.moe_has_shared[l] {
+                if resolve_metal_binding(m, m.moe_sh_w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_sh_w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+                   resolve_metal_binding(m, m.moe_sh_w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE shared expert quantization, falling back to CPU")
+                    <<
+                }
+                if m.moe_has_sh_gate[l] && resolve_metal_binding(m, m.moe_sh_gate_inp_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 {
+                    eprintln("gpu_metal: unsupported MoE shared gate quantization, falling back to CPU")
+                    <<
+                }
+            }
+        } else {
+            if resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 ||
+               resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &dummy_maps, dummy_data).kind < 0 {
+                eprintln("gpu_metal: unsupported layer weight quantization, falling back to CPU")
+                <<
+            }
         }
         if m.cfg.n_embd_per_layer > 0 {
             if resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &dummy_maps, dummy_data).kind < 0 ||
@@ -13354,7 +13805,173 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
         has_v_norm: m.cfg.has_v_norm,
         rope_dim_swa: m.cfg.rope_dim_swa,
         rope_table_len_swa: rope_tlen_swa,
-        rope_theta_swa: m.cfg.rope_theta_swa
+        rope_theta_swa: m.cfg.rope_theta_swa,
+        logit_rows: logit_rows,
+        is_moe: m.is_moe,
+        expert_count: m.cfg.expert_count,
+        expert_used_count: m.cfg.expert_used_count,
+        expert_hidden_dim: m.cfg.expert_hidden_dim,
+        shared_expert_hidden_dim: m.cfg.shared_expert_hidden_dim,
+        expert_gating_func: m.cfg.expert_gating_func,
+        expert_weights_norm: m.cfg.expert_weights_norm,
+        expert_weights_scale: m.cfg.expert_weights_scale,
+        moe_every: 1
+    }
+
+    can_stream := m.source_path.len > 0 && m.compact_weights.mappings.len == 1 && m.compact_weights.data.len == 0
+    $map_bytes := 0
+    if m.compact_weights.mappings.len > 0 {
+        map_bytes = m.compact_weights.mappings[0].len()
+    }
+    auto_stream_bytes := 7680 * 1024 * 1024
+    $exp_has_compact := false
+    if m.is_moe && can_stream {
+        for l in 0:ngl {
+            if m.moe_layer[l] {
+                for ei in 0:m.cfg.expert_count {
+                    w1o := m.moe_w1_off[l][ei]
+                    if w1o < 0 {
+                        cidx := -1 - w1o
+                        if cidx >= 0 && cidx < m.compact_weights.raw_map_idx.len && m.compact_weights.raw_map_idx[cidx] == 0 {
+                            exp_has_compact = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    want_moe_cache := m.is_moe && can_stream && exp_has_compact && (moe_cache_slots_arg > 0 || mem_budget_mib > 0 || map_bytes > auto_stream_bytes)
+    want_plan := can_stream && (want_moe_cache || stream_resident_arg >= 0 || mem_budget_mib > 0 || map_bytes > auto_stream_bytes)
+
+    $n_resident := ngl
+    $max_layer_bytes := 0
+    $layer_spans := [][]gpu_metal.StreamSpan{}
+    $layer_rel := [][]int{}
+    $layer_bytes := []int{}
+    $exp_plans := []gpu_metal.StreamLayerPlan{}
+    $exp_rel_w1 := []int{}
+    $exp_rel_w2 := []int{}
+    $exp_rel_w3 := []int{}
+    $max_exp_bytes := 0
+    $eff_moe_slots := 0
+    $use_streaming := false
+    $eff_budget_mib := mem_budget_mib
+    if eff_budget_mib <= 0 { eff_budget_mib = auto_budget_mib }
+    if eff_budget_mib <= 0 { eff_budget_mib = 6144 }
+
+    if want_plan {
+        $total_moe_exps := 0
+        for l in 0:ngl {
+            has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+            k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+            is_moe_l := m.is_moe && m.moe_layer[l]
+            $cidxs := []int{}
+            // Indices: 0:wq 1:wk 2:wv 3:wo 4:w1 5:w2 6:w3 7:ple_ig 8:ple_pr 9:moe_gate 10:sh_w1 11:sh_w2 12:sh_w3 13:sh_gate
+            $offs := [m.wq_off[l], 0, 0, m.wo_off[l], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if has_kv_l { offs[1] = m.wk_off[l] }
+            if has_kv_l && !k_eq_v_l { offs[2] = m.wv_off[l] }
+            if is_moe_l {
+                offs[9] = m.moe_gate_inp_off[l]
+                if m.moe_has_shared[l] {
+                    offs[10] = m.moe_sh_w1_off[l]
+                    offs[11] = m.moe_sh_w2_off[l]
+                    offs[12] = m.moe_sh_w3_off[l]
+                    if m.moe_has_sh_gate[l] { offs[13] = m.moe_sh_gate_inp_off[l] }
+                }
+            } else {
+                offs[4] = m.w1_off[l]
+                offs[5] = m.w2_off[l]
+                offs[6] = m.w3_off[l]
+            }
+            if m.cfg.is_gemma4 && m.cfg.n_embd_per_layer > 0 {
+                offs[7] = m.ple_inp_gate_off[l]
+                offs[8] = m.ple_proj_off[l]
+            }
+            for oi in 0:offs.len {
+                if offs[oi] < 0 { cidxs.push(-1 - offs[oi]) }
+                else { cidxs.push(-1) }
+            }
+            $sp := []gpu_metal.StreamSpan{}
+            $rl := []int{}
+            lb := build_stream_plan_spans(&m.compact_weights, &cidxs, $&sp, $&rl)
+            layer_spans.push(~sp)
+            layer_rel.push(~rl)
+            layer_bytes.push(lb)
+            if lb > max_layer_bytes { max_layer_bytes = lb }
+
+            if want_moe_cache {
+                for ei in 0:m.cfg.expert_count {
+                    $ecidxs := [-1, -1, -1]
+                    if is_moe_l {
+                        if m.moe_w1_off[l][ei] < 0 { ecidxs[0] = -1 - m.moe_w1_off[l][ei] }
+                        if m.moe_w2_off[l][ei] < 0 { ecidxs[1] = -1 - m.moe_w2_off[l][ei] }
+                        if m.moe_w3_off[l][ei] < 0 { ecidxs[2] = -1 - m.moe_w3_off[l][ei] }
+                    }
+                    $esp := []gpu_metal.StreamSpan{}
+                    $erl := []int{}
+                    eb := build_stream_plan_spans(&m.compact_weights, &ecidxs, $&esp, $&erl)
+                    if is_moe_l && eb > 0 { total_moe_exps += 1 }
+                    if eb > max_exp_bytes { max_exp_bytes = eb }
+                    exp_plans.push(gpu_metal.StreamLayerPlan{layer_idx: l, ring_slot: ei, spans: ~esp, total_bytes: eb})
+                    exp_rel_w1.push(erl[0])
+                    exp_rel_w2.push(erl[1])
+                    exp_rel_w3.push(erl[2])
+                }
+            }
+        }
+        $kv_elem_b := 4
+        if kv_f16 { kv_elem_b = 2 }
+        $kv_l_cnt := ngl
+        if m.cfg.n_kv_layers > 0 && m.cfg.n_kv_layers < kv_l_cnt { kv_l_cnt = m.cfg.n_kv_layers }
+        kv_b := kv_l_cnt * kv_slots * m.cfg.max_seq_len * m.cfg.kv_dim * kv_elem_b * 2
+        $global_b := compact_tensor_bytes(&m.compact_weights, m.embed_off)
+        if can_lm_head && m.lm_head_off < 0 && m.lm_head_off != m.embed_off {
+            global_b += compact_tensor_bytes(&m.compact_weights, m.lm_head_off)
+        }
+        if m.cfg.n_embd_per_layer > 0 {
+            global_b += compact_tensor_bytes(&m.compact_weights, m.ple_tok_embd_off)
+            global_b += compact_tensor_bytes(&m.compact_weights, m.ple_model_proj_off)
+        }
+        $lr_b := logit_rows
+        if lr_b < kv_slots { lr_b = kv_slots }
+        scratch_b := 96 * 1024 * 1024 + lr_b * m.cfg.vocab_size * 4
+        $moe_res_b := 0
+        if want_moe_cache && max_exp_bytes > 0 {
+            if moe_cache_slots_arg > 0 {
+                eff_moe_slots = moe_cache_slots_arg
+                moe_res_b = eff_moe_slots * max_exp_bytes
+            } else {
+                $min_slots := m.cfg.expert_used_count * 2
+                if min_slots < 8 { min_slots = 8 }
+                if min_slots > total_moe_exps && total_moe_exps > 0 { min_slots = total_moe_exps }
+                moe_res_b = min_slots * max_exp_bytes
+            }
+        }
+        fixed_b := kv_b + scratch_b + global_b + 2 * max_layer_bytes + moe_res_b
+        budget_b := eff_budget_mib * 1024 * 1024
+        $rem := budget_b - fixed_b
+        if stream_resident_arg >= 0 {
+            n_resident = stream_resident_arg
+            if n_resident < 0 { n_resident = 0 }
+            if n_resident > ngl { n_resident = ngl }
+        } else {
+            $nr := 0
+            while nr < ngl && layer_bytes[nr] <= rem {
+                rem -= layer_bytes[nr]
+                nr += 1
+            }
+            n_resident = nr
+        }
+        if want_moe_cache && max_exp_bytes > 0 && moe_cache_slots_arg <= 0 {
+            $avail := moe_res_b + rem
+            if avail < moe_res_b { avail = moe_res_b }
+            eff_moe_slots = avail / max_exp_bytes
+            $min_s := m.cfg.expert_used_count
+            if min_s < 4 { min_s = 4 }
+            if eff_moe_slots < min_s { eff_moe_slots = min_s }
+            if total_moe_exps > 0 && eff_moe_slots > total_moe_exps { eff_moe_slots = total_moe_exps }
+        }
+        use_streaming = n_resident < ngl || map_bytes > auto_stream_bytes || stream_resident_arg >= 0 || want_moe_cache
     }
 
     $w_ptr := ffi.null()
@@ -13379,24 +13996,26 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
     }
 
     $kq_map_bufs := []int{}
-    for mi in 0:m.compact_weights.mappings.len {
-        $bidx := -1
-        unsafe {
-            bidx = eng.bind_kq_region(m.compact_weights.mappings[mi].raw_ptr(), m.compact_weights.mappings[mi].len()) >>> (err) {
-                eprintln("gpu_metal: kq mmap bind failed (" + err.msg() + "), falling back to CPU")
-                eng.close()
-                <<
-            }
-        }
-        kq_map_bufs.push(bidx)
-    }
     $kq_data_buf := -1
-    if m.compact_weights.data.len > 0 {
-        unsafe {
-            kq_data_buf = eng.bind_kq_region(ffi.str_ptr(&m.compact_weights.data), m.compact_weights.data.len) >>> (err) {
-                eprintln("gpu_metal: kq buffer bind failed (" + err.msg() + "), falling back to CPU")
-                eng.close()
-                <<
+    if !use_streaming {
+        for mi in 0:m.compact_weights.mappings.len {
+            $bidx := -1
+            unsafe {
+                bidx = eng.bind_kq_region(m.compact_weights.mappings[mi].raw_ptr(), m.compact_weights.mappings[mi].len()) >>> (err) {
+                    eprintln("gpu_metal: kq mmap bind failed (" + err.msg() + "), falling back to CPU")
+                    eng.close()
+                    <<
+                }
+            }
+            kq_map_bufs.push(bidx)
+        }
+        if m.compact_weights.data.len > 0 {
+            unsafe {
+                kq_data_buf = eng.bind_kq_region(ffi.str_ptr(&m.compact_weights.data), m.compact_weights.data.len) >>> (err) {
+                    eprintln("gpu_metal: kq buffer bind failed (" + err.msg() + "), falling back to CPU")
+                    eng.close()
+                    <<
+                }
             }
         }
     }
@@ -13426,14 +14045,94 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
         }
         eng.set_rope_swa_offs(scos_off, ssin_off)
     }
-    if m.cfg.n_embd_per_layer > 0 {
-        ppn_off := eng.append_f32_slice(&m.ple_proj_norm) >>> (_) {
+
+    $stream_fd := -1
+    if use_streaming {
+        stream_fd = gpu_metal.stream_open_nocache(&m.source_path) >>> (err) {
+            eprintln("gpu_metal: streaming open failed (" + err.msg() + "), falling back to CPU")
             eng.close()
             <<
         }
-        ptok_b := resolve_metal_binding(m, m.ple_tok_embd_off, false, false, false, &kq_map_bufs, kq_data_buf)
-        pprj_b := resolve_metal_binding(m, m.ple_model_proj_off, false, false, false, &kq_map_bufs, kq_data_buf)
-        eng.set_ple_global(ptok_b, pprj_b, ppn_off)
+    }
+
+    if m.cfg.n_embd_per_layer > 0 {
+        ppn_off := eng.append_f32_slice(&m.ple_proj_norm) >>> (_) {
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
+        if use_streaming {
+            $pt_sp := []gpu_metal.StreamSpan{}
+            $pt_rl := []int{}
+            $pt_c := [-1]
+            if m.ple_tok_embd_off < 0 { pt_c[0] = -1 - m.ple_tok_embd_off }
+            pt_bytes := build_stream_plan_spans(&m.compact_weights, &pt_c, $&pt_sp, $&pt_rl)
+            $pt_bidx := -1
+            if pt_bytes > 0 {
+                pt_bidx = eng.alloc_stream_resident_buf(stream_fd, &pt_sp, pt_bytes) >>> (err) {
+                    eprintln("gpu_metal: resident PLE tok load failed (" + err.msg() + ")")
+                    gpu_metal.stream_close_fd(stream_fd)
+                    eng.close()
+                    <<
+                }
+            }
+            $pp_sp := []gpu_metal.StreamSpan{}
+            $pp_rl := []int{}
+            $pp_c := [-1]
+            if m.ple_model_proj_off < 0 { pp_c[0] = -1 - m.ple_model_proj_off }
+            pp_bytes := build_stream_plan_spans(&m.compact_weights, &pp_c, $&pp_sp, $&pp_rl)
+            $pp_bidx := -1
+            if pp_bytes > 0 {
+                pp_bidx = eng.alloc_stream_resident_buf(stream_fd, &pp_sp, pp_bytes) >>> (err) {
+                    eprintln("gpu_metal: resident PLE proj load failed (" + err.msg() + ")")
+                    gpu_metal.stream_close_fd(stream_fd)
+                    eng.close()
+                    <<
+                }
+            }
+            ptok_b := resolve_metal_stream_binding(m, m.ple_tok_embd_off, false, false, false, pt_bidx, pt_rl[0])
+            pprj_b := resolve_metal_stream_binding(m, m.ple_model_proj_off, false, false, false, pp_bidx, pp_rl[0])
+            eng.set_ple_global(ptok_b, pprj_b, ppn_off)
+        } else {
+            ptok_b := resolve_metal_binding(m, m.ple_tok_embd_off, false, false, false, &kq_map_bufs, kq_data_buf)
+            pprj_b := resolve_metal_binding(m, m.ple_model_proj_off, false, false, false, &kq_map_bufs, kq_data_buf)
+            eng.set_ple_global(ptok_b, pprj_b, ppn_off)
+        }
+    }
+
+    $plans := []gpu_metal.StreamLayerPlan{}
+    $max_stream_bytes := 0
+    if use_streaming {
+        for l in n_resident:ngl {
+            if layer_bytes[l] > max_stream_bytes { max_stream_bytes = layer_bytes[l] }
+            $sp_copy := []gpu_metal.StreamSpan{}
+            for si in 0:layer_spans[l].len {
+                sp_copy.push(layer_spans[l][si])
+            }
+            plans.push(gpu_metal.StreamLayerPlan{
+                layer_idx: l,
+                ring_slot: (l - n_resident) & 1,
+                spans: ~sp_copy,
+                total_bytes: layer_bytes[l]
+            })
+        }
+    }
+    has_stream_plans := plans.len > 0
+    if use_streaming && has_stream_plans {
+        _ := eng.enable_streaming(stream_fd, n_resident, max_stream_bytes, ~plans) >>> (err) {
+            eprintln("gpu_metal: stream ring init failed (" + err.msg() + ")")
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
+    }
+    if use_streaming && want_moe_cache && eff_moe_slots > 0 {
+        _ := eng.enable_moe_cache(stream_fd, eff_moe_slots, max_exp_bytes, ~exp_plans) >>> (err) {
+            eprintln("gpu_metal: moe cache init failed (" + err.msg() + ")")
+            gpu_metal.stream_close_fd(stream_fd)
+            eng.close()
+            <<
+        }
     }
 
     for l in 0:ngl {
@@ -13493,43 +14192,262 @@ fn init_model_metal(m $&Model, gpu_layers_arg int, kv_slots int, batch_cap int, 
             }
         }
         eng.set_layer_meta(l, an, fnm, qn, kn, pan, pfn, bqo, bko, bvo)
-        wq_b := resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        $wk_b := gpu_metal.empty_binding()
-        $wv_b := gpu_metal.empty_binding()
-        if has_kv_l {
-            wk_b = resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-            if !k_eq_v_l {
-                wv_b = resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+
+        $empty_bias := []f32{}
+        is_moe_l := m.is_moe && m.moe_layer[l]
+        if use_streaming {
+            $l_bidx := -1
+            if l < n_resident {
+                if layer_bytes[l] > 0 {
+                    l_bidx = eng.alloc_stream_resident_buf(stream_fd, &layer_spans[l], layer_bytes[l]) >>> (err) {
+                        eprintln("gpu_metal: resident layer load failed (" + err.msg() + ")")
+                        eng.close()
+                        <<
+                    }
+                }
+            } else {
+                l_bidx = eng.ring_buf_for_slot((l - n_resident) & 1)
+            }
+            wq_b := resolve_metal_stream_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][0])
+            $wk_b := gpu_metal.empty_binding()
+            $wv_b := gpu_metal.empty_binding()
+            if has_kv_l {
+                wk_b = resolve_metal_stream_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][1])
+                if !k_eq_v_l {
+                    wv_b = resolve_metal_stream_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][2])
+                }
+            }
+            wo_b := resolve_metal_stream_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][3])
+            $w1_b := gpu_metal.empty_binding()
+            $w2_b := gpu_metal.empty_binding()
+            $w3_b := gpu_metal.empty_binding()
+            if !is_moe_l {
+                w1_b = resolve_metal_stream_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][4])
+                w2_b = resolve_metal_stream_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][5])
+                w3_b = resolve_metal_stream_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][6])
+            }
+            eng.set_layer_weights(l, wq_b, wk_b, wv_b, wo_b, w1_b, w2_b, w3_b)
+            if is_moe_l {
+                gate_b := resolve_metal_stream_binding(m, m.moe_gate_inp_off[l], false, false, false, l_bidx, layer_rel[l][9])
+                $ew1 := []gpu_metal.MatrixBinding{}
+                $ew2 := []gpu_metal.MatrixBinding{}
+                $ew3 := []gpu_metal.MatrixBinding{}
+                for ei in 0:m.cfg.expert_count {
+                    k_exp := l * m.cfg.expert_count + ei
+                    ew1.push(resolve_metal_stream_binding(m, m.moe_w1_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, exp_rel_w1[k_exp]))
+                    ew2.push(resolve_metal_stream_binding(m, m.moe_w2_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, exp_rel_w2[k_exp]))
+                    ew3.push(resolve_metal_stream_binding(m, m.moe_w3_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, 0, exp_rel_w3[k_exp]))
+                }
+                $sh1 := gpu_metal.empty_binding()
+                $sh2 := gpu_metal.empty_binding()
+                $sh3 := gpu_metal.empty_binding()
+                $shg := gpu_metal.empty_binding()
+                if m.moe_has_shared[l] {
+                    sh1 = resolve_metal_stream_binding(m, m.moe_sh_w1_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][10])
+                    sh2 = resolve_metal_stream_binding(m, m.moe_sh_w2_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][11])
+                    sh3 = resolve_metal_stream_binding(m, m.moe_sh_w3_off[l], m.is_q4, m.is_q8, m.layers_p4, l_bidx, layer_rel[l][12])
+                    if m.moe_has_sh_gate[l] {
+                        shg = resolve_metal_stream_binding(m, m.moe_sh_gate_inp_off[l], false, false, false, l_bidx, layer_rel[l][13])
+                    }
+                }
+                $eb := &empty_bias
+                if l < m.moe_exp_probs_bias.len { eb = &m.moe_exp_probs_bias[l] }
+                eng.set_layer_moe(l, true, gate_b, eb, &ew1, &ew2, &ew3, m.moe_has_shared[l], sh1, sh2, sh3, m.moe_has_sh_gate[l], shg)
+            }
+            if m.cfg.is_gemma4 {
+                $ple_ig_b := gpu_metal.empty_binding()
+                $ple_pr_b := gpu_metal.empty_binding()
+                $ple_pn_off := 0
+                if m.cfg.n_embd_per_layer > 0 {
+                    ple_ig_b = resolve_metal_stream_binding(m, m.ple_inp_gate_off[l], false, false, false, l_bidx, layer_rel[l][7])
+                    ple_pr_b = resolve_metal_stream_binding(m, m.ple_proj_off[l], false, false, false, l_bidx, layer_rel[l][8])
+                    ple_pn_off = eng.append_f32_slice(&m.ple_post_norm[l]) >>> (_) {
+                        eng.close()
+                        <<
+                    }
+                }
+                $los := f32(1.0)
+                if m.layer_output_scale.len > l { los = m.layer_output_scale[l] }
+                eng.set_layer_gemma4(l, m.cfg.layer_is_swa[l], m.cfg.layer_head_dim[l], m.cfg.layer_n_kv_heads[l], m.cfg.layer_hidden_dim[l], m.cfg.layer_kv_source[l], k_eq_v_l, los, ple_ig_b, ple_pr_b, ple_pn_off)
+            }
+        } else {
+            wq_b := resolve_metal_binding(m, m.wq_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+            $wk_b := gpu_metal.empty_binding()
+            $wv_b := gpu_metal.empty_binding()
+            if has_kv_l {
+                wk_b = resolve_metal_binding(m, m.wk_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                if !k_eq_v_l {
+                    wv_b = resolve_metal_binding(m, m.wv_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                }
+            }
+            wo_b := resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+            $w1_b := gpu_metal.empty_binding()
+            $w2_b := gpu_metal.empty_binding()
+            $w3_b := gpu_metal.empty_binding()
+            if !is_moe_l {
+                w1_b = resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                w2_b = resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                w3_b = resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+            }
+            eng.set_layer_weights(l, wq_b, wk_b, wv_b, wo_b, w1_b, w2_b, w3_b)
+            if is_moe_l {
+                gate_b := resolve_metal_binding(m, m.moe_gate_inp_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                $ew1 := []gpu_metal.MatrixBinding{}
+                $ew2 := []gpu_metal.MatrixBinding{}
+                $ew3 := []gpu_metal.MatrixBinding{}
+                for ei in 0:m.cfg.expert_count {
+                    ew1.push(resolve_metal_binding(m, m.moe_w1_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf))
+                    ew2.push(resolve_metal_binding(m, m.moe_w2_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf))
+                    ew3.push(resolve_metal_binding(m, m.moe_w3_off[l][ei], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf))
+                }
+                $sh1 := gpu_metal.empty_binding()
+                $sh2 := gpu_metal.empty_binding()
+                $sh3 := gpu_metal.empty_binding()
+                $shg := gpu_metal.empty_binding()
+                if m.moe_has_shared[l] {
+                    sh1 = resolve_metal_binding(m, m.moe_sh_w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                    sh2 = resolve_metal_binding(m, m.moe_sh_w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                    sh3 = resolve_metal_binding(m, m.moe_sh_w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
+                    if m.moe_has_sh_gate[l] {
+                        shg = resolve_metal_binding(m, m.moe_sh_gate_inp_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                    }
+                }
+                $eb := &empty_bias
+                if l < m.moe_exp_probs_bias.len { eb = &m.moe_exp_probs_bias[l] }
+                eng.set_layer_moe(l, true, gate_b, eb, &ew1, &ew2, &ew3, m.moe_has_shared[l], sh1, sh2, sh3, m.moe_has_sh_gate[l], shg)
+            }
+            if m.cfg.is_gemma4 {
+                $ple_ig_b := gpu_metal.empty_binding()
+                $ple_pr_b := gpu_metal.empty_binding()
+                $ple_pn_off := 0
+                if m.cfg.n_embd_per_layer > 0 {
+                    ple_ig_b = resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                    ple_pr_b = resolve_metal_binding(m, m.ple_proj_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
+                    ple_pn_off = eng.append_f32_slice(&m.ple_post_norm[l]) >>> (_) {
+                        eng.close()
+                        <<
+                    }
+                }
+                $los := f32(1.0)
+                if m.layer_output_scale.len > l { los = m.layer_output_scale[l] }
+                eng.set_layer_gemma4(l, m.cfg.layer_is_swa[l], m.cfg.layer_head_dim[l], m.cfg.layer_n_kv_heads[l], m.cfg.layer_hidden_dim[l], m.cfg.layer_kv_source[l], k_eq_v_l, los, ple_ig_b, ple_pr_b, ple_pn_off)
             }
         }
-        wo_b := resolve_metal_binding(m, m.wo_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        w1_b := resolve_metal_binding(m, m.w1_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        w2_b := resolve_metal_binding(m, m.w2_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        w3_b := resolve_metal_binding(m, m.w3_off[l], m.is_q4, m.is_q8, m.layers_p4, &kq_map_bufs, kq_data_buf)
-        eng.set_layer_weights(l, wq_b, wk_b, wv_b, wo_b, w1_b, w2_b, w3_b)
-        if m.cfg.is_gemma4 {
-            $ple_ig_b := gpu_metal.empty_binding()
-            $ple_pr_b := gpu_metal.empty_binding()
-            $ple_pn_off := 0
-            if m.cfg.n_embd_per_layer > 0 {
-                ple_ig_b = resolve_metal_binding(m, m.ple_inp_gate_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
-                ple_pr_b = resolve_metal_binding(m, m.ple_proj_off[l], false, false, false, &kq_map_bufs, kq_data_buf)
-                ple_pn_off = eng.append_f32_slice(&m.ple_post_norm[l]) >>> (_) {
+    }
+
+    if use_streaming {
+        $emb_sp := []gpu_metal.StreamSpan{}
+        $emb_rl := []int{}
+        $emb_c := [-1]
+        if m.embed_off < 0 { emb_c[0] = -1 - m.embed_off }
+        emb_bytes := build_stream_plan_spans(&m.compact_weights, &emb_c, $&emb_sp, $&emb_rl)
+        $emb_bidx := -1
+        if emb_bytes > 0 {
+            emb_bidx = eng.alloc_stream_resident_buf(stream_fd, &emb_sp, emb_bytes) >>> (err) {
+                eprintln("gpu_metal: resident embed load failed (" + err.msg() + ")")
+                if !has_stream_plans { gpu_metal.stream_close_fd(stream_fd) }
+                eng.close()
+                <<
+            }
+        }
+        emb_b := resolve_metal_stream_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, emb_bidx, emb_rl[0])
+        eng.set_embed_binding(emb_b)
+
+        $lm_bidx := emb_bidx
+        $lm_reloff := emb_rl[0]
+        if can_lm_head && m.lm_head_off != m.embed_off {
+            $lm_sp := []gpu_metal.StreamSpan{}
+            $lm_rl := []int{}
+            $lm_c := [-1]
+            if m.lm_head_off < 0 { lm_c[0] = -1 - m.lm_head_off }
+            lm_bytes := build_stream_plan_spans(&m.compact_weights, &lm_c, $&lm_sp, $&lm_rl)
+            lm_bidx = -1
+            lm_reloff = lm_rl[0]
+            if lm_bytes > 0 {
+                lm_bidx = eng.alloc_stream_resident_buf(stream_fd, &lm_sp, lm_bytes) >>> (err) {
+                    eprintln("gpu_metal: resident lm_head load failed (" + err.msg() + ")")
+                    if !has_stream_plans { gpu_metal.stream_close_fd(stream_fd) }
                     eng.close()
                     <<
                 }
             }
-            $los := f32(1.0)
-            if m.layer_output_scale.len > l { los = m.layer_output_scale[l] }
-            eng.set_layer_gemma4(l, m.cfg.layer_is_swa[l], m.cfg.layer_head_dim[l], m.cfg.layer_n_kv_heads[l], m.cfg.layer_hidden_dim[l], m.cfg.layer_kv_source[l], k_eq_v_l, los, ple_ig_b, ple_pr_b, ple_pn_off)
+        }
+        lm_b := resolve_metal_stream_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, lm_bidx, lm_reloff)
+        eng.set_lm_head_binding(lm_b)
+        eng.has_lm_head = (lm_b.kind >= 0) && (ngl == m.cfg.n_layers)
+        if !has_stream_plans && !want_moe_cache {
+            gpu_metal.stream_close_fd(stream_fd)
+        } else if has_stream_plans {
+            eng.start_initial_stream_prefetch()
+        }
+        if m.compact_weights.mappings.len > 0 {
+            advise_dontneed_quiet(&m.compact_weights.mappings[0], map_bytes)
+        }
+        eprintln("gpu_metal: streaming enabled (resident=" + str(n_resident) + "/" + str(ngl) + " layers, ring=" + str(eng.stream_ring_bytes / (1024 * 1024)) + " MiB, moe_slots=" + str(eng.moe_cache_slots) + ", budget=" + str(eff_budget_mib) + " MiB)")
+    } else {
+        emb_b := resolve_metal_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, &kq_map_bufs, kq_data_buf)
+        eng.set_embed_binding(emb_b)
+        lm_b := resolve_metal_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, &kq_map_bufs, kq_data_buf)
+        eng.set_lm_head_binding(lm_b)
+        eng.has_lm_head = (lm_b.kind >= 0) && (ngl == m.cfg.n_layers)
+        if eng.zero_copy_kq && m.compact_weights.mappings.len == 1 && map_bytes >= 64 * 1024 * 1024 {
+            $raw_do := []int{}
+            $raw_dl := []int{}
+            $sparse_offs := []int{}
+            $sparse_lens := []int{}
+            if can_lm_head {
+                push_compact_span(&m.compact_weights, m.lm_head_off, $&raw_do, $&raw_dl)
+            }
+            if m.embed_off < 0 && (!can_lm_head || m.embed_off != m.lm_head_off) {
+                push_compact_span(&m.compact_weights, m.embed_off, $&sparse_offs, $&sparse_lens)
+            }
+            if m.cfg.n_embd_per_layer > 0 {
+                push_compact_span(&m.compact_weights, m.ple_model_proj_off, $&raw_do, $&raw_dl)
+                push_compact_span(&m.compact_weights, m.ple_tok_embd_off, $&sparse_offs, $&sparse_lens)
+            }
+            for l in 0:ngl {
+                has_kv_l := !m.cfg.is_gemma4 || m.cfg.n_kv_layers <= 0 || l < m.cfg.n_kv_layers
+                k_eq_v_l := m.cfg.is_gemma4 && m.cfg.layer_k_eq_v[l]
+                is_moe_l := m.is_moe && m.moe_layer[l]
+                push_compact_span(&m.compact_weights, m.wq_off[l], $&raw_do, $&raw_dl)
+                if has_kv_l {
+                    push_compact_span(&m.compact_weights, m.wk_off[l], $&raw_do, $&raw_dl)
+                    if !k_eq_v_l { push_compact_span(&m.compact_weights, m.wv_off[l], $&raw_do, $&raw_dl) }
+                }
+                push_compact_span(&m.compact_weights, m.wo_off[l], $&raw_do, $&raw_dl)
+                if is_moe_l {
+                    push_compact_span(&m.compact_weights, m.moe_gate_inp_off[l], $&raw_do, $&raw_dl)
+                    for ei in 0:m.cfg.expert_count {
+                        push_compact_span(&m.compact_weights, m.moe_w1_off[l][ei], $&raw_do, $&raw_dl)
+                        push_compact_span(&m.compact_weights, m.moe_w2_off[l][ei], $&raw_do, $&raw_dl)
+                        push_compact_span(&m.compact_weights, m.moe_w3_off[l][ei], $&raw_do, $&raw_dl)
+                    }
+                    if m.moe_has_shared[l] {
+                        push_compact_span(&m.compact_weights, m.moe_sh_w1_off[l], $&raw_do, $&raw_dl)
+                        push_compact_span(&m.compact_weights, m.moe_sh_w2_off[l], $&raw_do, $&raw_dl)
+                        push_compact_span(&m.compact_weights, m.moe_sh_w3_off[l], $&raw_do, $&raw_dl)
+                        if m.moe_has_sh_gate[l] {
+                            push_compact_span(&m.compact_weights, m.moe_sh_gate_inp_off[l], $&raw_do, $&raw_dl)
+                        }
+                    }
+                } else {
+                    push_compact_span(&m.compact_weights, m.w1_off[l], $&raw_do, $&raw_dl)
+                    push_compact_span(&m.compact_weights, m.w2_off[l], $&raw_do, $&raw_dl)
+                    push_compact_span(&m.compact_weights, m.w3_off[l], $&raw_do, $&raw_dl)
+                }
+                if m.cfg.n_embd_per_layer > 0 {
+                    push_compact_span(&m.compact_weights, m.ple_inp_gate_off[l], $&raw_do, $&raw_dl)
+                    push_compact_span(&m.compact_weights, m.ple_proj_off[l], $&raw_do, $&raw_dl)
+                }
+            }
+            $dense_offs := []int{}
+            $dense_lens := []int{}
+            sort_merge_spans(&raw_do, &raw_dl, 1048576, $&dense_offs, $&dense_lens)
+            unsafe {
+                eng.prepare_kq_active_spans(m.compact_weights.mappings[0].raw_ptr(), map_bytes, &dense_offs, &dense_lens, &sparse_offs, &sparse_lens, has_concurrent_stream)
+            }
         }
     }
-
-    emb_b := resolve_metal_binding(m, m.embed_off, m.embed_q4 || m.embed_p4, false, m.embed_p4, &kq_map_bufs, kq_data_buf)
-    eng.set_embed_binding(emb_b)
-    lm_b := resolve_metal_binding(m, m.lm_head_off, m.lm_head_q4, m.lm_head_q8, m.lm_head_p4, &kq_map_bufs, kq_data_buf)
-    eng.set_lm_head_binding(lm_b)
-    eng.has_lm_head = (lm_b.kind >= 0) && (ngl == m.cfg.n_layers)
     m.metal = eng
 }
 
@@ -13575,6 +14493,10 @@ fn print_main_help() {
     println("  --threads N         CPU worker threads; <=0 auto-detects cores (default: 1)")
     println("  --gpu               Offload all layers to Apple Silicon Metal GPU")
     println("  -ngl, --gpu-layers N Offload first N transformer layers to Metal GPU (0 = CPU)")
+    println("  --mem-budget N      Hard Metal VRAM+KV budget in MiB for NVMe streaming (0 = auto)")
+    println("  --no-gpu-pack       Disable GPU-side IQ3_S->IQ3_P4K4 prefill repacking")
+    println("  --stream-resident N Pin first N layers in VRAM and stream remainder (default: -1)")
+    println("  --moe-cache-slots N Bounded Metal LRU cache slots for streamed MoE experts (-1 = auto)")
     println("  --rope-type T       RoPE layout: auto|norm|neox (default: auto)")
     println("  --q8k-act           Use integer Q8_K activation dot products for K-quants")
     println("  --f32-act           Force F32 activations even in multi-thread K-quant mode")
@@ -13621,6 +14543,9 @@ fn print_cmd_help(cmd &string) int {
         println("  --lora-scale F              Override LoRA scale")
         println("  --draft PATH                Draft model for speculative decoding")
         println("  --draft-k N                 Draft lookahead tokens (default: 4)")
+        println("  --mem-budget N              Hard Metal VRAM+KV budget in MiB for streaming (0 = auto)")
+        println("  --no-gpu-pack               Disable GPU-side IQ3_S->IQ3_P4K4 prefill repacking")
+        println("  --stream-resident N         Pin first N layers and stream remaining layers")
         println("  --mmproj PATH               Vision projector path")
         println("  --image SPEC                Image file, URL, data: URI, or rgb: spec (repeatable)")
         println("  --q8k-act / --f32-act       Toggle integer Q8_K vs F32 K-quant activations")
@@ -13683,6 +14608,7 @@ fn print_cmd_help(cmd &string) int {
         println("  --kv-dtype D        KV cache dtype (default: f32)")
         println("  --threads N         CPU worker threads (default: 1)")
     println("  --gpu, -ngl N       Offload all / first N layers to Metal GPU")
+        println("  --no-gpu-pack       Disable GPU-side IQ3_S->IQ3_P4K4 prefill repacking")
         println("  --q8k-act / --f32-act")
         << 0
     }
@@ -13847,6 +14773,28 @@ fn print_cmd_help(cmd &string) int {
     << 1
 }
 
+fn minimal_dummy_kv_cfg() ModelConfig {
+    << ModelConfig{
+        dim: 1, hidden_dim: 1, n_layers: 1, n_heads: 1, n_kv_heads: 1,
+        head_dim: 1, kv_dim: 1, vocab_size: 1, max_seq_len: KV_BLOCK_SIZE,
+        rope_theta: 10000.0, rope_freq_scale: 1.0, rope_dim: 0, rope_interleaved: false,
+        rope_scaling_type: "", rope_yarn_orig_ctx: 0, rope_yarn_beta_fast: 32.0, rope_yarn_beta_slow: 1.0, rope_yarn_attn_factor: 0.0,
+        sliding_window: 0, attn_logit_softcap: 0.0, logit_softcap: 0.0,
+        use_geglu: false, expert_count: 0, expert_used_count: 0, expert_hidden_dim: 0,
+        shared_expert_count: 0, shared_expert_hidden_dim: 0, expert_gating_func: 0,
+        expert_weights_norm: false, expert_weights_scale: 1.0,
+        kv_lora_rank: 0, q_lora_rank: 0, qk_nope_head_dim: 0, qk_rope_head_dim: 0, v_head_dim: 0, q_dim: 1,
+        embed_scale: f32(1.0),
+        rms_eps: 0.00001, bos_token_id: -1, eos_token_id: 2, is_gpt2_tok: false,
+        tok_model: "", arch: "", chat_template: "",
+        ssm_conv_kernel: 0, ssm_inner_size: 0, ssm_state_size: 0, ssm_time_step_rank: 0,
+        is_gemma4: false, n_kv_layers: 1, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
+        rope_dim_swa: 0, rope_theta_swa: 10000.0,
+        layer_is_swa: []bool{}, layer_head_dim: []int{}, layer_n_kv_heads: []int{},
+        layer_hidden_dim: []int{}, layer_kv_source: []int{}, layer_k_eq_v: []bool{}
+    }
+}
+
 fn main() int {
     raw_args := os.argv()
     $args := []string{}
@@ -13902,6 +14850,10 @@ fn main() int {
     $disable_remote_img_urls := false
     $force_f32_act := false
     $gpu_layers_arg := 0
+    $mem_budget_arg := 0
+    $gpu_pack_arg := true
+    $stream_resident_arg := -1
+    $moe_cache_slots_arg := -1
     $want_help := false
     $want_version := false
     $ai := 1
@@ -13995,10 +14947,34 @@ fn main() int {
         } else if arg == "--gpu" {
             gpu_layers_arg = -1
             ai += 1
+        } else if arg == "--no-gpu-pack" {
+            gpu_pack_arg = false
+            ai += 1
         } else if (arg == "-ngl" || arg == "--gpu-layers") && ai + 1 < raw_args.len {
             gs := raw_args[ai + 1]
             gpu_layers_arg = strconv.atoi(&gs) >>> (err) {
                 eprintln("invalid --gpu-layers: " + err.msg())
+                << 1
+            }
+            ai += 2
+        } else if arg == "--mem-budget" && ai + 1 < raw_args.len {
+            ms := raw_args[ai + 1]
+            mem_budget_arg = strconv.atoi(&ms) >>> (err) {
+                eprintln("invalid --mem-budget: " + err.msg())
+                << 1
+            }
+            ai += 2
+        } else if arg == "--stream-resident" && ai + 1 < raw_args.len {
+            rs := raw_args[ai + 1]
+            stream_resident_arg = strconv.atoi(&rs) >>> (err) {
+                eprintln("invalid --stream-resident: " + err.msg())
+                << 1
+            }
+            ai += 2
+        } else if arg == "--moe-cache-slots" && ai + 1 < raw_args.len {
+            cs := raw_args[ai + 1]
+            moe_cache_slots_arg = strconv.atoi(&cs) >>> (err) {
+                eprintln("invalid --moe-cache-slots: " + err.msg())
                 << 1
             }
             ai += 2
@@ -14302,45 +15278,89 @@ fn main() int {
     } else if mode == "generate" || mode == "train-lora" || mode == "train-dpo" || mode == "train-grpo" || mode == "train-rlvr" || mode == "train-distill" || mode == "perplexity" || mode == "inspect" || mode == "merge-lora" || ((mode == "bench" || mode == "bench-f32act") && args.len > 3 && args[3] == "single") {
         kv_slots = 1
     }
-    $kv := new_paged_kv_cache(&model.cfg, kv_slots, kv_dtype) >>> (err) {
-        eprintln("kv error: " + err.msg())
-        << 1
-    }
     $batch_cap := PREFILL_CHUNK
     if kv_slots > batch_cap { batch_cap = kv_slots }
-    if gpu_layers_arg != 0 && batch_cap < 64 { batch_cap = 64 }
-    init_model_mt_scratch($&model, batch_cap)
+    $metal_batch_cap := batch_cap
+    if gpu_layers_arg != 0 && metal_batch_cap < 256 { metal_batch_cap = 256 }
+    $logit_rows := kv_slots
+    if mode == "generate" && draft_arg.len > 0 {
+        $v_rows := draft_k + 1
+        if v_rows < 2 { v_rows = 2 }
+        if v_rows > PREFILL_CHUNK { v_rows = PREFILL_CHUNK }
+        if v_rows > logit_rows { logit_rows = v_rows }
+    }
+    $auto_budget_mib := 6144
+    if mode == "generate" && draft_arg.len > 0 { auto_budget_mib = 5120 }
     if mode == "verify" || mode == "verify-f32act" || mode == "bench" || mode == "bench-f32act" || mode == "generate" || mode == "perplexity" || mode == "serve" {
         use_kv_f16 := kv_dtype.element_bytes() == 2 && kv_dtype.encode_bits(f32(1.0)) == 0x3c00
-        init_model_metal($&model, gpu_layers_arg, kv_slots, batch_cap, use_kv_f16)
+        init_model_metal($&model, gpu_layers_arg, kv_slots, metal_batch_cap, use_kv_f16, mem_budget_arg, auto_budget_mib, stream_resident_arg, logit_rows, moe_cache_slots_arg, false)
+        if gpu_pack_arg && mem_budget_arg == 0 && model.metal.active {
+            $pk_rc := model.metal.pack_gpu_weights() >>> (err) {
+                eprintln("gpu_metal: pack_gpu_weights failed (" + err.msg() + ")")
+                << 0
+            }
+            _ := pk_rc
+        }
+    }
+    full_gpu_kv := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head && (mode == "generate" || ((mode == "bench" || mode == "bench-f32act") && args.len > 3 && args[3] == "single"))
+    skip_cpu_scratch := full_gpu_kv && image_args.len == 0
+    if !skip_cpu_scratch {
+        init_model_mt_scratch($&model, batch_cap)
+    }
+    $dummy_kv_cfg := minimal_dummy_kv_cfg()
+    $kv := new_paged_kv_cache(&dummy_kv_cfg, 1, kv_dtype) >>> (err) {
+        eprintln("kv error: " + err.msg())
+        close_model_pool($&model)
+        << 1
+    }
+    if !full_gpu_kv {
+        kv = new_paged_kv_cache(&model.cfg, kv_slots, kv_dtype) >>> (err) {
+            eprintln("kv error: " + err.msg())
+            close_model_pool($&model)
+            << 1
+        }
     }
     $row_cache := []ForwardRow{}
     for _ in 0:batch_cap {
         row_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1})
     }
-    $sx := alloc_zeros(batch_cap * model.cfg.dim)
-    $sxb_w := max_kv_buf_dim(&model.cfg)
-    if max_q_buf_dim(&model.cfg) > sxb_w { sxb_w = max_q_buf_dim(&model.cfg) }
-    if model.cfg.dim > sxb_w { sxb_w = model.cfg.dim }
-    $sxb := alloc_zeros(batch_cap * sxb_w)
-    $sxb2 := alloc_zeros(batch_cap * model.cfg.dim)
-    $sq := alloc_zeros(batch_cap * max_q_buf_dim(&model.cfg))
-    $sk := alloc_zeros(batch_cap * max_kv_buf_dim(&model.cfg))
-    $sv := alloc_zeros(batch_cap * max_kv_buf_dim(&model.cfg))
-    $shb := alloc_zeros(batch_cap * ffn_max_hidden(&model.cfg))
-    $shb2 := alloc_zeros(batch_cap * ffn_max_hidden(&model.cfg))
+    $sx := alloc_zeros(1)
+    $sxb := alloc_zeros(1)
+    $sxb2 := alloc_zeros(1)
+    $sq := alloc_zeros(1)
+    $sk := alloc_zeros(1)
+    $sv := alloc_zeros(1)
+    $shb := alloc_zeros(1)
+    $shb2 := alloc_zeros(1)
+    $sxq := alloc_i8_zeros(1)
+    $sxs := alloc_zeros(1)
+    if !skip_cpu_scratch {
+        sx = alloc_zeros(batch_cap * model.cfg.dim)
+        $sxb_w := max_kv_buf_dim(&model.cfg)
+        if max_q_buf_dim(&model.cfg) > sxb_w { sxb_w = max_q_buf_dim(&model.cfg) }
+        if model.cfg.dim > sxb_w { sxb_w = model.cfg.dim }
+        sxb = alloc_zeros(batch_cap * sxb_w)
+        sxb2 = alloc_zeros(batch_cap * model.cfg.dim)
+        sq = alloc_zeros(batch_cap * max_q_buf_dim(&model.cfg))
+        sk = alloc_zeros(batch_cap * max_kv_buf_dim(&model.cfg))
+        sv = alloc_zeros(batch_cap * max_kv_buf_dim(&model.cfg))
+        shb = alloc_zeros(batch_cap * ffn_max_hidden(&model.cfg))
+        shb2 = alloc_zeros(batch_cap * ffn_max_hidden(&model.cfg))
+        $q_cap := max_q_buf_dim(&model.cfg)
+        $kvd := max_kv_buf_dim(&model.cfg)
+        if kvd > q_cap { q_cap = kvd }
+        mh := ffn_max_hidden(&model.cfg)
+        if mh > q_cap { q_cap = mh }
+        sxq = alloc_i8_zeros(batch_cap * q_cap)
+        sxs = alloc_zeros(batch_cap * ((q_cap + 31) / 32))
+    } else if !model.metal.has_embed {
+        sx = alloc_zeros(batch_cap * model.cfg.dim)
+    }
     $logit_rows := 1
     if kv_slots > 1 {
         logit_rows = kv_slots
     }
     $slogits := alloc_zeros(logit_rows * model.cfg.vocab_size)
-    $q_cap := max_q_buf_dim(&model.cfg)
-    $kvd := max_kv_buf_dim(&model.cfg)
-    if kvd > q_cap { q_cap = kvd }
-    mh := ffn_max_hidden(&model.cfg)
-    if mh > q_cap { q_cap = mh }
-    $sxq := alloc_i8_zeros(batch_cap * q_cap)
-    $sxs := alloc_zeros(batch_cap * ((q_cap + 31) / 32))
 
     $prompts := [][]int{}
     prompts.push([1, 7, 42])
@@ -14377,6 +15397,13 @@ fn main() int {
         if model.metal.active {
             println("metal_layers:" + str(model.metal.n_gpu_layers))
             println("metal_zero_copy:" + str(model.metal.zero_copy_kq))
+            if model.metal.streaming {
+                println("metal_stream_resident:" + str(model.metal.n_resident_layers) + "/" + str(model.metal.n_gpu_layers))
+                println("metal_stream_ring_mib:" + str(model.metal.stream_ring_bytes / (1024 * 1024)))
+            }
+            if model.metal.moe_cache_slots > 0 {
+                println("metal_moe_cache_slots:" + str(model.metal.moe_cache_slots))
+            }
         }
         if model.is_moe { println("expert_count:" + str(model.cfg.expert_count)) }
         if model.is_mamba { println("is_mamba:true") }
@@ -14409,6 +15436,10 @@ fn main() int {
             }
         }
         println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+        if model.metal.moe_cache_slots > 0 {
+            println("metal_moe_cache_hits:" + str(model.metal.moe_cache_hits()))
+            println("metal_moe_cache_misses:" + str(model.metal.moe_cache_misses()))
+        }
         println("kv_allocs:" + str(kv.alloc_count))
         println("kv_storage_bytes:" + str(kv.storage_bytes))
         println("compact_weight_bytes:" + str(model.compact_weights.total_bytes))
@@ -14479,14 +15510,23 @@ fn main() int {
         }
 
         $bench_prompt := []int{}
+        $bench_empty_logits := []f32{}
+        bench_metal_full := model.metal.active && model.metal.n_gpu_layers == model.cfg.n_layers && model.metal.has_lm_head
         if prompt_len > 1 {
             for pi in 0:prompt_len {
                 tid := (pi * 17 + 1) % model.cfg.vocab_size
                 bench_prompt.push(tid)
             }
-            _ := forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
-                eprintln("warmup error: " + err.msg())
-                << 1
+            if bench_metal_full {
+                _ := forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&bench_empty_logits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
+                    eprintln("warmup error: " + err.msg())
+                    << 1
+                }
+            } else {
+                _ := forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
+                    eprintln("warmup error: " + err.msg())
+                    << 1
+                }
             }
             kv_free_slot($&kv, 0)
         } else {
@@ -14499,14 +15539,28 @@ fn main() int {
         ttft_start := time.now()
         $first_tok := 0
         if prompt_len > 1 {
-            first_tok = forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
-                eprintln("bench prefill error: " + err.msg())
-                << 1
+            if bench_metal_full {
+                first_tok = forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&bench_empty_logits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
+                    eprintln("bench prefill error: " + err.msg())
+                    << 1
+                }
+            } else {
+                first_tok = forward_prefill_batch(&model, $&kv, $&row_cache, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, &bench_prompt, 0, use_q8, true) >>> (err) {
+                    eprintln("bench prefill error: " + err.msg())
+                    << 1
+                }
             }
         } else {
-            first_tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, prompts[0][0], 0, use_q8) >>> (err) {
-                eprintln("bench error: " + err.msg())
-                << 1
+            if bench_metal_full {
+                first_tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&bench_empty_logits, $&sxq, $&sxs, 0, prompts[0][0], 0, use_q8) >>> (err) {
+                    eprintln("bench error: " + err.msg())
+                    << 1
+                }
+            } else {
+                first_tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, prompts[0][0], 0, use_q8) >>> (err) {
+                    eprintln("bench error: " + err.msg())
+                    << 1
+                }
             }
         }
         ttft_ns := time.since(ttft_start)
@@ -14525,9 +15579,16 @@ fn main() int {
                 kv_free_slot($&kv, 0)
                 pos = 0
             }
-            tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, tok, pos, use_q8) >>> (err) {
-                eprintln("bench error: " + err.msg())
-                << 1
+            if bench_metal_full {
+                tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&bench_empty_logits, $&sxq, $&sxs, 0, tok, pos, use_q8) >>> (err) {
+                    eprintln("bench error: " + err.msg())
+                    << 1
+                }
+            } else {
+                tok = forward_token(&model, $&kv, $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv, $&shb, $&shb2, $&slogits, $&sxq, $&sxs, 0, tok, pos, use_q8) >>> (err) {
+                    eprintln("bench error: " + err.msg())
+                    << 1
+                }
             }
             pos += 1
             decode_ns.push(time.since(t0))
@@ -14584,6 +15645,15 @@ fn main() int {
         if model.metal.active {
             println("metal_layers:" + str(model.metal.n_gpu_layers))
             println("metal_zero_copy:" + str(model.metal.zero_copy_kq))
+            if model.metal.streaming {
+                println("metal_stream_resident:" + str(model.metal.n_resident_layers) + "/" + str(model.metal.n_gpu_layers))
+                println("metal_stream_ring_mib:" + str(model.metal.stream_ring_bytes / (1024 * 1024)))
+            }
+            if model.metal.moe_cache_slots > 0 {
+                println("metal_moe_cache_slots:" + str(model.metal.moe_cache_slots))
+                println("metal_moe_cache_hits:" + str(model.metal.moe_cache_hits()))
+                println("metal_moe_cache_misses:" + str(model.metal.moe_cache_misses()))
+            }
         }
         close_model_pool($&model)
         << 0
@@ -14812,39 +15882,99 @@ fn main() int {
         }
         println("load_ms:" + str(load_ns / 1000000))
         println("prompt_ids:" + join_ints(&prompt_ids))
+        if model.metal.active {
+            println("metal_layers:" + str(model.metal.n_gpu_layers))
+            println("metal_zero_copy:" + str(model.metal.zero_copy_kq))
+            if model.metal.streaming {
+                println("metal_stream_resident:" + str(model.metal.n_resident_layers) + "/" + str(model.metal.n_gpu_layers))
+                println("metal_stream_ring_mib:" + str(model.metal.stream_ring_bytes / (1024 * 1024)))
+            }
+            if model.metal.moe_cache_slots > 0 {
+                println("metal_moe_cache_slots:" + str(model.metal.moe_cache_slots))
+            }
+        }
 
         if draft_arg.len > 0 {
             $draft := load_model(draft_arg, ctx_limit, use_p4) >>> (err) {
                 eprintln("draft load error: " + err.msg())
+                close_model_pool($&model)
                 << 1
             }
-            $dkv := new_paged_kv_cache(&draft.cfg, 1, kv_dtype) >>> (err) {
+            if threads_arg > 1 {
+                draft.pool = sync_pool.new_thread_pool(threads_arg)
+                draft.n_threads = draft.pool.num_threads()
+            }
+            $d_batch_cap := PREFILL_CHUNK
+            if gpu_layers_arg != 0 {
+                d_kv_f16 := kv_dtype.element_bytes() == 2 && kv_dtype.encode_bits(f32(1.0)) == 0x3c00
+                init_model_metal($&draft, gpu_layers_arg, 1, 256, d_kv_f16, 0, 6144, -1, 1, -1, model.metal.streaming)
+                if gpu_pack_arg && mem_budget_arg == 0 && draft.metal.active {
+                    $dpk_rc := draft.metal.pack_gpu_weights() >>> (err) {
+                        eprintln("gpu_metal: draft pack_gpu_weights failed (" + err.msg() + ")")
+                        << 0
+                    }
+                    _ := dpk_rc
+                }
+            }
+            if draft.metal.active {
+                println("draft_metal_layers:" + str(draft.metal.n_gpu_layers))
+            }
+            $dkv_cfg := minimal_dummy_kv_cfg()
+            $dkv_use_dummy := draft.metal.active && draft.metal.n_gpu_layers == draft.cfg.n_layers && draft.metal.has_lm_head
+            if !dkv_use_dummy {
+                init_model_mt_scratch($&draft, d_batch_cap)
+            }
+            $dkv := new_paged_kv_cache(&dkv_cfg, 1, kv_dtype) >>> (err) {
                 eprintln("draft kv error: " + err.msg())
+                close_model_pool($&draft)
+                close_model_pool($&model)
                 << 1
+            }
+            if !dkv_use_dummy {
+                dkv = new_paged_kv_cache(&draft.cfg, 1, kv_dtype) >>> (err) {
+                    eprintln("draft kv error: " + err.msg())
+                    close_model_pool($&draft)
+                    close_model_pool($&model)
+                    << 1
+                }
             }
             $drow_cache := []ForwardRow{}
             for _ in 0:PREFILL_CHUNK {
                 drow_cache.push(ForwardRow{slot: 0, pos: 0, kv_offset: 0, table_offset: 0, token: -1})
             }
-            $dx := alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
-            $dxb_w := max_kv_buf_dim(&draft.cfg)
-            if max_q_buf_dim(&draft.cfg) > dxb_w { dxb_w = max_q_buf_dim(&draft.cfg) }
-            if draft.cfg.dim > dxb_w { dxb_w = draft.cfg.dim }
-            $dxb := alloc_zeros(PREFILL_CHUNK * dxb_w)
-            $dxb2 := alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
-            $dq := alloc_zeros(PREFILL_CHUNK * max_q_buf_dim(&draft.cfg))
-            $dk := alloc_zeros(PREFILL_CHUNK * max_kv_buf_dim(&draft.cfg))
-            $dv := alloc_zeros(PREFILL_CHUNK * max_kv_buf_dim(&draft.cfg))
-            $dhb := alloc_zeros(PREFILL_CHUNK * ffn_max_hidden(&draft.cfg))
-            $dhb2 := alloc_zeros(PREFILL_CHUNK * ffn_max_hidden(&draft.cfg))
+            $dx := alloc_zeros(1)
+            $dxb := alloc_zeros(1)
+            $dxb2 := alloc_zeros(1)
+            $dq := alloc_zeros(1)
+            $dk := alloc_zeros(1)
+            $dv := alloc_zeros(1)
+            $dhb := alloc_zeros(1)
+            $dhb2 := alloc_zeros(1)
+            $dxq := alloc_i8_zeros(1)
+            $dxs := alloc_zeros(1)
+            if !dkv_use_dummy {
+                dx = alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
+                $dxb_w := max_kv_buf_dim(&draft.cfg)
+                if max_q_buf_dim(&draft.cfg) > dxb_w { dxb_w = max_q_buf_dim(&draft.cfg) }
+                if draft.cfg.dim > dxb_w { dxb_w = draft.cfg.dim }
+                dxb = alloc_zeros(PREFILL_CHUNK * dxb_w)
+                dxb2 = alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
+                dq = alloc_zeros(PREFILL_CHUNK * max_q_buf_dim(&draft.cfg))
+                dk = alloc_zeros(PREFILL_CHUNK * max_kv_buf_dim(&draft.cfg))
+                dv = alloc_zeros(PREFILL_CHUNK * max_kv_buf_dim(&draft.cfg))
+                dhb = alloc_zeros(PREFILL_CHUNK * ffn_max_hidden(&draft.cfg))
+                dhb2 = alloc_zeros(PREFILL_CHUNK * ffn_max_hidden(&draft.cfg))
+                $dq_cap := max_q_buf_dim(&draft.cfg)
+                $dkvd := max_kv_buf_dim(&draft.cfg)
+                if dkvd > dq_cap { dq_cap = dkvd }
+                dmh := ffn_max_hidden(&draft.cfg)
+                if dmh > dq_cap { dq_cap = dmh }
+                dxq = alloc_i8_zeros(PREFILL_CHUNK * dq_cap)
+                dxs = alloc_zeros(PREFILL_CHUNK * ((dq_cap + 31) / 32))
+            } else if !draft.metal.has_embed {
+                dx = alloc_zeros(PREFILL_CHUNK * draft.cfg.dim)
+            }
             $dlogits := alloc_zeros(draft.cfg.vocab_size)
-            $dq_cap := max_q_buf_dim(&draft.cfg)
-            $dkvd := max_kv_buf_dim(&draft.cfg)
-            if dkvd > dq_cap { dq_cap = dkvd }
-            dmh := ffn_max_hidden(&draft.cfg)
-            if dmh > dq_cap { dq_cap = dmh }
-            $dxq := alloc_i8_zeros(PREFILL_CHUNK * dq_cap)
-            $dxs := alloc_zeros(PREFILL_CHUNK * ((dq_cap + 31) / 32))
 
             sres := run_speculative_generation(&model, $&kv, $&row_cache,
                                                $&sx, $&sxb, $&sxb2, $&sq, $&sk, $&sv,
@@ -14857,6 +15987,8 @@ fn main() int {
                                                presence_penalty_milli, frequency_penalty_milli,
                                                seed, ignore_eos, draft_k) >>> (err) {
                 eprintln("speculative error: " + err.msg())
+                close_model_pool($&draft)
+                close_model_pool($&model)
                 << 1
             }
             println("prefill_ns:" + str(sres.out.prefill_ns))
@@ -14866,7 +15998,14 @@ fn main() int {
             println("spec_drafted:" + str(sres.drafted))
             println("spec_accepted:" + str(sres.accepted))
             println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
-            if kv.free_top != kv.num_blocks || dkv.free_top != dkv.num_blocks { << 4 }
+        if model.metal.moe_cache_slots > 0 {
+            println("metal_moe_cache_hits:" + str(model.metal.moe_cache_hits()))
+            println("metal_moe_cache_misses:" + str(model.metal.moe_cache_misses()))
+        }
+            kv_ok := kv.free_top == kv.num_blocks && dkv.free_top == dkv.num_blocks
+            close_model_pool($&draft)
+            close_model_pool($&model)
+            if !kv_ok { << 4 }
             << 0
         }
 
@@ -14929,6 +16068,10 @@ fn main() int {
         println("generated_ids:" + join_ints(&gen.ids))
         println("generated_text:" + gen.text)
         println("kv_free_after:" + str(kv.free_top) + "/" + str(kv.num_blocks))
+        if model.metal.moe_cache_slots > 0 {
+            println("metal_moe_cache_hits:" + str(model.metal.moe_cache_hits()))
+            println("metal_moe_cache_misses:" + str(model.metal.moe_cache_misses()))
+        }
         if kv.free_top != kv.num_blocks {
             close_model_pool($&model)
             << 4

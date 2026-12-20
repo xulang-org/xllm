@@ -5,6 +5,7 @@
 #ffi
 #math
 #os
+#tensor
 
 pub const WK_NONE = -1
 pub const WK_F32 = 0
@@ -15,6 +16,7 @@ pub const WK_Q5_K = 4
 pub const WK_Q6_K = 5
 pub const WK_IQ3_S = 6
 pub const WK_BF16 = 7
+pub const WK_IQ3_P4K4 = 8
 
 const BUF_W_F32 = 0
 const BUF_W_Q4_QS = 1
@@ -35,7 +37,9 @@ const BUF_KV_K = 15
 const BUF_KV_V = 16
 const BUF_PLE = 17
 const BUF_PLE_TMP = 18
-const BUF_KQ_START = 19
+const BUF_MOE_LOGITS = 19
+const BUF_MOE_OUT = 20
+const BUF_KQ_START = 21
 
 const PIPE_GEMM_F32 = 0
 const PIPE_GEMM_Q4 = 1
@@ -90,6 +94,75 @@ const PIPE_VCOPY = 49
 const PIPE_VADD_SCALE = 50
 const PIPE_PLE_COMBINE = 51
 const PIPE_PLE_GATE_ACT = 52
+const PIPE_MOE_ZERO = 53
+const PIPE_MOE_ACCUM = 54
+const PIPE_MOE_ACCUM_SHARED = 55
+const PIPE_ARGMAX_P2 = 56
+const PIPE_GEMM_MM32_Q4 = 57
+const PIPE_GEMM_MM32_Q8 = 58
+const PIPE_GEMM_MM32_Q4K = 59
+const PIPE_GEMM_MM32_Q5K = 60
+const PIPE_GEMM_MM32_Q6K = 61
+const PIPE_GEMM_MM32_IQ3S = 62
+const PIPE_GEMM_MM32_BF16 = 63
+const PIPE_POST_NORM_ADD = 64
+const PIPE_POST_NORM_ADD_PRE_NORM = 65
+const PIPE_FLASH_ATTN_D256_F32 = 66
+const PIPE_FLASH_ATTN_D256_F16 = 67
+const PIPE_FLASH_ATTN_MMA_Q16_F32 = 68
+const PIPE_FLASH_ATTN_MMA_Q16_F16 = 69
+const PIPE_FLASH_ATTN_MMA_Q8_F32 = 70
+const PIPE_FLASH_ATTN_MMA_Q8_F16 = 71
+const PIPE_GEMM_MM_FFN_IQ3S = 72
+const PIPE_GEMM_MM32_FFN_IQ3S = 73
+const PIPE_FLASH_ATTN_MMA_GQA16_F32 = 74
+const PIPE_FLASH_ATTN_MMA_GQA16_F16 = 75
+const PIPE_GEMV_PLE_GATE_IQ3S = 76
+const PIPE_GEMV_QKV_MIXED = 77
+const PIPE_GEMV_IQ3S_SK = 78
+const PIPE_GEMV_Q4K_SK = 79
+const PIPE_GEMM_MM_FFN_Q4K = 80
+const PIPE_GEMM_MM32_FFN_Q4K = 81
+const PIPE_REPACK_IQ3S_P4K4 = 82
+const PIPE_GEMM_MM_IQ3_P4K4 = 83
+const PIPE_GEMM_MM32_IQ3_P4K4 = 84
+const PIPE_GEMM_MM_FFN_IQ3_P4K4 = 85
+const PIPE_GEMM_MM32_FFN_IQ3_P4K4 = 86
+const PIPE_GEMM_MM_IQ3_P4K4_HX = 87
+const PIPE_GEMM_MM32_IQ3_P4K4_HX = 88
+const PIPE_GEMM_MM_IQ3S_HX = 89
+const PIPE_GEMM_MM32_IQ3S_HX = 90
+const PIPE_GEMM_MM_Q4K_HX = 91
+const PIPE_GEMM_MM32_Q4K_HX = 92
+const PIPE_GEMM_MM_FFN_IQ3_P4K4_HX = 93
+const PIPE_GEMM_MM32_FFN_IQ3_P4K4_HX = 94
+const PIPE_GEMV_Q6K_ARGMAX = 95
+const PIPE_GEMV_Q4K_U4 = 96
+const PIPE_FA_SPLITK_P1_F32 = 97
+const PIPE_FA_SPLITK_P1_F16 = 98
+const PIPE_FA_SPLITK_P2 = 99
+const PIPE_GEMM_Q4K_TC8 = 100
+const PIPE_GEMM_GATE_UP_Q4K_TC8 = 101
+const PIPE_GEMM_Q6K_ARGMAX_TC8 = 102
+const PIPE_FLASH_ATTN_MMA_GQA_D512_F16 = 103
+const PIPE_GEMM_MM32_PLE_IQ3_P4K4 = 104
+const PIPE_GEMM_FFN_IQ3_S_TC8 = 105
+const PIPE_GEMM_MM_FFN_Q4K_HX = 106
+const PIPE_GEMM_MM32_FFN_Q4K_HX = 107
+const PIPE_POST_NORM_PLE_GATE_IQ3S = 108
+const PIPE_POST_NORM_ADD_FROM_PRE_NORM = 109
+const PIPE_PLE_EMBED_COMBINE_Q6K = 110
+const PIPE_GEMM_Q6K_ARGMAX_TC4 = 111
+const PIPE_GEMM_IQ3S_TC4 = 112
+const PIPE_FA_SPLITK_GQA4_D256_F16 = 113
+const PIPE_FA_SPLITK_GQA4_D512_F16 = 114
+const PIPE_GEMM_IQ3S_TC4_H4 = 115
+const PIPE_GEMM_IQ3S_NB1 = 116
+
+const TAIL_NONE = 0
+const TAIL_FINAL_NORM_ONLY = 1
+const TAIL_LM_HEAD_LAST = 2
+const TAIL_LM_HEAD_ALL = 3
 
 pub struct MatrixBinding {
     pub kind int
@@ -136,6 +209,16 @@ pub struct MetalSpec {
     pub rope_dim_swa int
     pub rope_table_len_swa int
     pub rope_theta_swa f64
+    pub logit_rows int
+    pub is_moe bool
+    pub expert_count int
+    pub expert_used_count int
+    pub expert_hidden_dim int
+    pub shared_expert_hidden_dim int
+    pub expert_gating_func int
+    pub expert_weights_norm bool
+    pub expert_weights_scale f64
+    pub moe_every int
 }
 
 pub struct MetalEngine {
@@ -144,10 +227,24 @@ pub struct MetalEngine {
     pub has_embed bool
     pub has_lm_head bool
     pub zero_copy_kq bool
+    pub kq_nocopy_warm bool
+    pub streaming bool
+    pub n_resident_layers int
+    pub n_streamed_layers int
+    pub stream_ring_bytes int
+    pub resident_weight_bytes int
+    pub moe_cache_active bool
+    pub moe_cache_slots int
+    argmax_scratch_u32 int
     spec MetalSpec
     devices []gpu.Device
     pipes []gpu.ComputePipeline
     bufs []gpu.Buffer
+    stream_fd int
+    io_helper StreamIoHelper
+    ring_buf_idx []int
+    ring_ptrs []c_ptr
+    stream_plans []StreamLayerPlan
     u_std []u8
     u_row []u8
     pub x_ptr c_ptr
@@ -155,6 +252,7 @@ pub struct MetalEngine {
     pub argmax_ptr c_ptr
     pub xb_ptr c_ptr
     pub ple_ptr c_ptr
+    moe_logits_ptr c_ptr
     f32_arena_bytes int
     attn_norm_off []int
     ffn_norm_off []int
@@ -192,6 +290,42 @@ pub struct MetalEngine {
     ple_inp_gate_bind []MatrixBinding
     ple_proj_bind_l []MatrixBinding
     ple_post_norm_off []int
+    layer_is_moe []bool
+    moe_gate_bind []MatrixBinding
+    moe_exp_probs_bias [][]f32
+    moe_w1_bind [][]MatrixBinding
+    moe_w2_bind [][]MatrixBinding
+    moe_w3_bind [][]MatrixBinding
+    moe_has_shared []bool
+    moe_sh_w1_bind []MatrixBinding
+    moe_sh_w2_bind []MatrixBinding
+    moe_sh_w3_bind []MatrixBinding
+    moe_has_sh_gate []bool
+    moe_sh_gate_bind []MatrixBinding
+    moe_cache_buf_idx []int
+    moe_cache_ptrs []c_ptr
+    moe_expert_plans []StreamLayerPlan
+    moe_cache_state c_ptr
+    gpu_pack_buf_idx int
+    gpu_pack_active bool
+    pk_wq_bind []MatrixBinding
+    pk_wk_bind []MatrixBinding
+    pk_wv_bind []MatrixBinding
+    pk_wo_bind []MatrixBinding
+    pk_w1_bind []MatrixBinding
+    pk_w2_bind []MatrixBinding
+    pk_w3_bind []MatrixBinding
+    pk_ple_ig_bind []MatrixBinding
+    pk_ple_pr_bind []MatrixBinding
+}
+
+struct PackJob {
+    l int
+    slot int
+    src MatrixBinding
+    rows int
+    cols int
+    dst_off int
 }
 
 pub fn empty_binding() MatrixBinding {
@@ -208,7 +342,12 @@ pub fn empty_spec() MetalSpec {
         logit_softcap: 0.0, embed_scale: f32(1.0), use_geglu: false,
         has_qkv_bias: false, has_qk_norm: false, has_post_norms: false, has_lm_head: false, kv_f16: false,
         is_gemma4: false, n_kv_layers: 0, n_embd_per_layer: 0, attn_scale: f32(0), has_v_norm: false,
-        rope_dim_swa: 0, rope_table_len_swa: 0, rope_theta_swa: 10000.0
+        rope_dim_swa: 0, rope_table_len_swa: 0, rope_theta_swa: 10000.0,
+        logit_rows: 0,
+        is_moe: false, expert_count: 0, expert_used_count: 0,
+        expert_hidden_dim: 0, shared_expert_hidden_dim: 0,
+        expert_gating_func: 0, expert_weights_norm: false,
+        expert_weights_scale: 1.0, moe_every: 0
     }
 }
 
@@ -219,10 +358,24 @@ pub fn empty() MetalEngine {
         has_embed: false,
         has_lm_head: false,
         zero_copy_kq: false,
+        kq_nocopy_warm: false,
+        streaming: false,
+        n_resident_layers: 0,
+        n_streamed_layers: 0,
+        stream_ring_bytes: 0,
+        resident_weight_bytes: 0,
+        moe_cache_active: false,
+        moe_cache_slots: 0,
+        argmax_scratch_u32: 0,
         spec: empty_spec(),
         devices: []gpu.Device{},
         pipes: []gpu.ComputePipeline{},
         bufs: []gpu.Buffer{},
+        stream_fd: -1,
+        io_helper: empty_io_helper(),
+        ring_buf_idx: []int{},
+        ring_ptrs: []c_ptr{},
+        stream_plans: []StreamLayerPlan{},
         u_std: []u8{},
         u_row: []u8{},
         x_ptr: ffi.null(),
@@ -230,6 +383,7 @@ pub fn empty() MetalEngine {
         argmax_ptr: ffi.null(),
         xb_ptr: ffi.null(),
         ple_ptr: ffi.null(),
+        moe_logits_ptr: ffi.null(),
         f32_arena_bytes: 0,
         attn_norm_off: []int{},
         ffn_norm_off: []int{},
@@ -266,7 +420,34 @@ pub fn empty() MetalEngine {
         layer_output_scale: []f32{},
         ple_inp_gate_bind: []MatrixBinding{},
         ple_proj_bind_l: []MatrixBinding{},
-        ple_post_norm_off: []int{}
+        ple_post_norm_off: []int{},
+        layer_is_moe: []bool{},
+        moe_gate_bind: []MatrixBinding{},
+        moe_exp_probs_bias: [][]f32{},
+        moe_w1_bind: [][]MatrixBinding{},
+        moe_w2_bind: [][]MatrixBinding{},
+        moe_w3_bind: [][]MatrixBinding{},
+        moe_has_shared: []bool{},
+        moe_sh_w1_bind: []MatrixBinding{},
+        moe_sh_w2_bind: []MatrixBinding{},
+        moe_sh_w3_bind: []MatrixBinding{},
+        moe_has_sh_gate: []bool{},
+        moe_sh_gate_bind: []MatrixBinding{},
+        moe_cache_buf_idx: []int{},
+        moe_cache_ptrs: []c_ptr{},
+        moe_expert_plans: []StreamLayerPlan{},
+        moe_cache_state: ffi.null(),
+        gpu_pack_buf_idx: -1,
+        gpu_pack_active: false,
+        pk_wq_bind: []MatrixBinding{},
+        pk_wk_bind: []MatrixBinding{},
+        pk_wv_bind: []MatrixBinding{},
+        pk_wo_bind: []MatrixBinding{},
+        pk_w1_bind: []MatrixBinding{},
+        pk_w2_bind: []MatrixBinding{},
+        pk_w3_bind: []MatrixBinding{},
+        pk_ple_ig_bind: []MatrixBinding{},
+        pk_ple_pr_bind: []MatrixBinding{}
     }
 }
 
@@ -318,7 +499,7 @@ fn set_row_a(u $&[]u8, t int, v int) {
 }
 
 fn set_row_b(u $&[]u8, t int, v int) {
-    unsafe { ffi.write_i32(ffi.bytes_mut_ptr(u), 320 + t * 4, i32(v)) }
+    unsafe { ffi.write_i32(ffi.bytes_mut_ptr(u), 1088 + t * 4, i32(v)) }
 }
 
 fn copy_host_to_buf(dev &gpu.Device, buf &gpu.Buffer, byte_off int, src_ptr c_ptr, byte_len int) int {
@@ -373,7 +554,7 @@ pub fn create(spec MetalSpec,
     e.pipes.push(compile_pipe(&dev, &code, "flash_attn_d128_f32", 3, 1, U_ROW_BYTES, 128) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "vadd_inplace_f32", 1, 1, U_STD_BYTES, 256) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "ffn_act_inplace_f32", 1, 1, U_STD_BYTES, 256) >>>)
-    e.pipes.push(compile_pipe(&dev, &code, "logit_softcap_argmax_f32", 0, 2, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "logit_softcap_argmax_p1", 0, 2, U_STD_BYTES, 256) >>>)
 
     e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_f32", 2, 1, U_STD_BYTES, 128) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_q4_0_p4k4", 3, 1, U_STD_BYTES, 128) >>>)
@@ -404,8 +585,72 @@ pub fn create(spec MetalSpec,
     e.pipes.push(compile_pipe(&dev, &code, "embed_bf16", 1, 1, U_ROW_BYTES, 256) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "vcopy_f32", 1, 1, U_STD_BYTES, 256) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "vadd_scale_inplace_f32", 1, 1, U_STD_BYTES, 256) >>>)
-    e.pipes.push(compile_pipe(&dev, &code, "ple_combine_f32", 2, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "ple_combine_f32", 2, 1, U_STD_BYTES, 32) >>>)
     e.pipes.push(compile_pipe(&dev, &code, "ple_gate_act_f32", 1, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "moe_zero_f32", 0, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "moe_accum_weighted_f32", 1, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "moe_accum_shared_f32", 2, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "logit_softcap_argmax_p2", 0, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q4_0_p4k4", 3, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q8_0_p4k4", 3, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q4_k", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q5_k", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q6_k", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_iq3_s", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_bf16", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "post_norm_add_f32", 2, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "post_norm_add_pre_norm_f32", 2, 2, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_d256_f32", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_d256_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_q16_f32", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_q16_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_q8_f32", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_q8_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_ffn_iq3_s", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ffn_iq3_s", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_gqa16_f32", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_gqa16_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_ple_gate_act_iq3_s", 3, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_qkv_mixed", 2, 3, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_iq3_s_sk", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_q4_k_sk", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_ffn_q4_k", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ffn_q4_k", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "repack_iq3s_to_p4k4", 1, 1, U_STD_BYTES, 32) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_iq3_p4k4", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_iq3_p4k4", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_ffn_iq3_p4k4", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ffn_iq3_p4k4", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_iq3_p4k4_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_iq3_p4k4_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_iq3_s_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_iq3_s_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_q4_k_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_q4_k_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_ffn_iq3_p4k4_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ffn_iq3_p4k4_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_q6_k_argmax_f32", 2, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemv_q4_k_u4", 2, 1, U_STD_BYTES, 32) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_splitk_p1_f32", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_splitk_p1_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_splitk_p2", 1, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_q4_k_tc8", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_gate_up_act_q4_k_tc8", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_q6_k_argmax_tc8", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_mma_gqa_d512_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ple_iq3_p4k4", 3, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_gate_up_act_iq3_s_tc8", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm_ffn_q4_k_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_mm32_ffn_q4_k_hx", 2, 1, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "post_norm_add_ple_gate_act_iq3_s", 5, 2, U_STD_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "post_norm_add_from_pre_norm_f32", 3, 2, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "ple_embed_combine_q6_k", 2, 1, U_ROW_BYTES, 32) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_q6_k_argmax_tc4_2r_tgx", 2, 1, U_STD_BYTES, 256) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_iq3_s_tc4", 2, 1, U_STD_BYTES, 32) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_splitk_gqa4_d256_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "flash_attn_splitk_gqa4_d512_f16", 3, 1, U_ROW_BYTES, 128) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_iq3_s_tc4_h4", 2, 1, U_STD_BYTES, 64) >>>)
+    e.pipes.push(compile_pipe(&dev, &code, "gemm_iq3_s_nb1", 2, 1, U_STD_BYTES, 64) >>>)
 
     rw := gpu.BUFFER_COMPUTE_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_WRITE
     ro := gpu.BUFFER_COMPUTE_STORAGE_READ
@@ -448,9 +693,18 @@ pub fn create(spec MetalSpec,
     $bc := spec.batch_cap
     if bc < 1 { bc = 1 }
     if ks > bc { bc = ks }
+    $lr := spec.logit_rows
+    if lr < ks { lr = ks }
+    $arg_cap := bc
+    if lr > arg_cap { arg_cap = lr }
     $xb_w := spec.kv_dim
     if spec.q_dim > xb_w { xb_w = spec.q_dim }
     if spec.dim > xb_w { xb_w = spec.dim }
+
+    $hb_dim := spec.hidden_dim
+    if spec.expert_hidden_dim > hb_dim { hb_dim = spec.expert_hidden_dim }
+    if spec.shared_expert_hidden_dim > hb_dim { hb_dim = spec.shared_expert_hidden_dim }
+    if hb_dim < 1 { hb_dim = 1 }
 
     x_buf := dev.buffer(bc * spec.dim * 4 + 16, rw) >>>
     xb_buf := dev.buffer(bc * xb_w * 4 + 16, rw) >>>
@@ -458,10 +712,15 @@ pub fn create(spec MetalSpec,
     q_buf := dev.buffer(bc * spec.q_dim * 4 + 16, rw) >>>
     k_buf := dev.buffer(bc * spec.kv_dim * 4 + 16, rw) >>>
     v_buf := dev.buffer(bc * spec.kv_dim * 4 + 16, rw) >>>
-    hb_buf := dev.buffer(bc * spec.hidden_dim * 4 + 16, rw) >>>
-    hb2_buf := dev.buffer(bc * spec.hidden_dim * 4 + 16, rw) >>>
-    logits_buf := dev.buffer(ks * spec.vocab_size * 4 + 16, rw) >>>
-    argmax_buf := dev.buffer(bc * 8 + 16, rw) >>>
+    hb_buf := dev.buffer(bc * hb_dim * 4 + 16, rw) >>>
+    hb2_buf := dev.buffer(bc * hb_dim * 4 + 16, rw) >>>
+    logits_buf := dev.buffer(lr * spec.vocab_size * 4 + 16, rw) >>>
+    $arg_bytes := arg_cap * 8 + 65536 + 16
+    fa_ml_floats := ((spec.n_heads * 32 + 15) / 16) * 16
+    fa_splitk_bytes := (fa_ml_floats + 16 * spec.q_dim) * 4 + 16
+    if fa_splitk_bytes > arg_bytes { arg_bytes = fa_splitk_bytes }
+    argmax_buf := dev.buffer(arg_bytes, rw) >>>
+    e.argmax_scratch_u32 = arg_cap * 2
 
     $kv_elem_bytes := 4
     if spec.kv_f16 { kv_elem_bytes = 2 }
@@ -480,6 +739,17 @@ pub fn create(spec MetalSpec,
     ple_buf := dev.buffer(ple_bytes, rw) >>>
     ple_tmp_buf := dev.buffer(ple_bytes, rw) >>>
 
+    $moe_log_bytes := 16
+    $moe_out_bytes := 16
+    if spec.is_moe {
+        $ne := spec.expert_count
+        if ne < 1 { ne = 1 }
+        moe_log_bytes = bc * ne * 4 + 16
+        moe_out_bytes = bc * spec.dim * 4 + 16
+    }
+    moe_logits_buf := dev.buffer(moe_log_bytes, rw) >>>
+    moe_out_buf := dev.buffer(moe_out_bytes, rw) >>>
+
     unsafe {
         e.x_ptr = dev.buffer_shared_ptr(&x_buf)
         e.xb_ptr = dev.buffer_shared_ptr(&xb_buf)
@@ -487,6 +757,9 @@ pub fn create(spec MetalSpec,
         e.argmax_ptr = dev.buffer_shared_ptr(&argmax_buf)
         if spec.n_embd_per_layer > 0 {
             e.ple_ptr = dev.buffer_shared_ptr(&ple_buf)
+        }
+        if spec.is_moe {
+            e.moe_logits_ptr = dev.buffer_shared_ptr(&moe_logits_buf)
         }
     }
 
@@ -504,12 +777,15 @@ pub fn create(spec MetalSpec,
     e.bufs.push(kv_v_buf)
     e.bufs.push(ple_buf)
     e.bufs.push(ple_tmp_buf)
+    e.bufs.push(moe_logits_buf)
+    e.bufs.push(moe_out_buf)
 
     e.devices.push(dev)
     e.u_std.resize_zero(U_STD_BYTES)
     e.u_row.resize_zero(U_ROW_BYTES)
     e.f32_arena_bytes = weights_len
     e.zero_copy_kq = true
+    e.kq_nocopy_warm = true
 
     for l in 0:spec.n_gpu_layers {
         e.attn_norm_off.push(0)
@@ -538,6 +814,27 @@ pub fn create(spec MetalSpec,
         e.ple_inp_gate_bind.push(empty_binding())
         e.ple_proj_bind_l.push(empty_binding())
         e.ple_post_norm_off.push(0)
+        e.layer_is_moe.push(false)
+        e.moe_gate_bind.push(empty_binding())
+        e.moe_exp_probs_bias.push([]f32{})
+        e.moe_w1_bind.push([]MatrixBinding{})
+        e.moe_w2_bind.push([]MatrixBinding{})
+        e.moe_w3_bind.push([]MatrixBinding{})
+        e.moe_has_shared.push(false)
+        e.moe_sh_w1_bind.push(empty_binding())
+        e.moe_sh_w2_bind.push(empty_binding())
+        e.moe_sh_w3_bind.push(empty_binding())
+        e.moe_has_sh_gate.push(false)
+        e.moe_sh_gate_bind.push(empty_binding())
+        e.pk_wq_bind.push(empty_binding())
+        e.pk_wk_bind.push(empty_binding())
+        e.pk_wv_bind.push(empty_binding())
+        e.pk_wo_bind.push(empty_binding())
+        e.pk_w1_bind.push(empty_binding())
+        e.pk_w2_bind.push(empty_binding())
+        e.pk_w3_bind.push(empty_binding())
+        e.pk_ple_ig_bind.push(empty_binding())
+        e.pk_ple_pr_bind.push(empty_binding())
     }
     e.active = true
     << e
@@ -614,6 +911,32 @@ pub fn (e $&MetalEngine) set_layer_weights(l int, wq MatrixBinding, wk MatrixBin
     e.w3_bind[l] = w3
 }
 
+pub fn (e $&MetalEngine) set_layer_moe(l int, is_moe bool, gate MatrixBinding, exp_bias &[]f32,
+                                       w1 &[]MatrixBinding, w2 &[]MatrixBinding, w3 &[]MatrixBinding,
+                                       has_shared bool, sh_w1 MatrixBinding, sh_w2 MatrixBinding, sh_w3 MatrixBinding,
+                                       has_sh_gate bool, sh_gate MatrixBinding) {
+    e.layer_is_moe[l] = is_moe
+    e.moe_gate_bind[l] = gate
+    $eb := []f32{}
+    for i in 0:exp_bias.len { eb.push(exp_bias[i]) }
+    e.moe_exp_probs_bias[l] = ~eb
+    $cw1 := []MatrixBinding{}
+    $cw2 := []MatrixBinding{}
+    $cw3 := []MatrixBinding{}
+    for i in 0:w1.len { cw1.push(w1[i]) }
+    for i in 0:w2.len { cw2.push(w2[i]) }
+    for i in 0:w3.len { cw3.push(w3[i]) }
+    e.moe_w1_bind[l] = ~cw1
+    e.moe_w2_bind[l] = ~cw2
+    e.moe_w3_bind[l] = ~cw3
+    e.moe_has_shared[l] = has_shared
+    e.moe_sh_w1_bind[l] = sh_w1
+    e.moe_sh_w2_bind[l] = sh_w2
+    e.moe_sh_w3_bind[l] = sh_w3
+    e.moe_has_sh_gate[l] = has_sh_gate
+    e.moe_sh_gate_bind[l] = sh_gate
+}
+
 unsafe fn alloc_kq_buf(dev &gpu.Device, ptr c_ptr, byte_len int, aligned int, nocopy_ok $&bool) gpu.Buffer {
     b := dev.buffer_from_host_nocopy(ptr, aligned, gpu.BUFFER_COMPUTE_STORAGE_READ) >>> (err) {
         _ := err
@@ -638,16 +961,336 @@ pub unsafe fn (e $&MetalEngine) bind_kq_region(ptr c_ptr, byte_len int) int {
     $b := alloc_kq_buf(&e.devices[0], ptr, byte_len, aligned, $&nocopy_ok) >>>
     if !nocopy_ok {
         e.zero_copy_kq = false
+        e.kq_nocopy_warm = false
         copy_host_to_buf(&e.devices[0], &b, 0, ptr, byte_len) >>>
     }
     e.bufs.push(b)
     << idx
 }
 
+pub unsafe fn (e $&MetalEngine) prepare_kq_active_spans(base_ptr c_ptr, map_len int,
+                                                        dense_offs &[]int, dense_lens &[]int,
+                                                        sparse_offs &[]int, sparse_lens &[]int,
+                                                        has_concurrent_stream bool) {
+    if !e.zero_copy_kq || ffi.is_null(base_ptr) || map_len <= 0 { << }
+    $pg := os.getpagesize()
+    if pg <= 0 { pg = 16384 }
+    for i in 0:sparse_offs.len {
+        stream_advise_random_subrange(base_ptr, sparse_offs[i], sparse_lens[i], pg)
+    }
+    $dense_total := 0
+    for i in 0:dense_lens.len {
+        if dense_lens[i] > 0 { dense_total += dense_lens[i] }
+    }
+    if dense_total < 64 * 1024 * 1024 || dense_total > 8 * 1024 * 1024 * 1024 { << }
+    if !has_concurrent_stream {
+        stream_prefault_spans_mt(base_ptr, dense_offs, dense_lens, pg)
+        e.kq_nocopy_warm = true
+    } else {
+        pct := stream_spans_mincore_pct(base_ptr, dense_offs, dense_lens, pg)
+        if pct >= 90 {
+            stream_prefault_spans_mt(base_ptr, dense_offs, dense_lens, pg)
+            e.kq_nocopy_warm = true
+        } else {
+            e.kq_nocopy_warm = false
+        }
+    }
+}
+
+fn close_buf_quiet(b $&gpu.Buffer) {
+    _ := b.close() >>> (_) { << }
+}
+
+fn cleanup_fence_quiet(f $&gpu.Fence) {
+    _ := f.wait() >>> (_) { << }
+    _ := f.close() >>> (_) { << }
+}
+
+pub fn (e $&MetalEngine) alloc_stream_resident_buf(fd int, spans &[]StreamSpan, byte_len int) int {
+    if e.devices.len == 0 { >> errors.new("gpu_metal: device closed") }
+    idx := e.bufs.len
+    $alloc_len := byte_len
+    if alloc_len < 16 { alloc_len = 16 }
+    $b := e.devices[0].buffer(alloc_len, gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+    if byte_len > 0 && spans.len > 0 {
+        if !e.io_helper.active {
+            e.io_helper = stream_io_helper_create()
+        }
+        unsafe {
+            dst := e.devices[0].buffer_shared_ptr(&b)
+            if ffi.is_null(dst) {
+                close_buf_quiet($&b)
+                >> errors.new("gpu_metal: buffer_shared_ptr returned null for resident buffer")
+            }
+            stream_load_spans_mt(&e.io_helper, fd, spans, dst) >>> (err) {
+                close_buf_quiet($&b)
+                >> err
+            }
+        }
+        e.resident_weight_bytes += byte_len
+    }
+    e.bufs.push(b)
+    << idx
+}
+
+pub fn (e $&MetalEngine) enable_streaming(fd int, n_resident int, ring_slot_bytes int, plans []StreamLayerPlan) int {
+    if e.devices.len == 0 { >> errors.new("gpu_metal: device closed") }
+    has_plans := plans.len > 0
+    e.stream_fd = fd
+    e.n_resident_layers = n_resident
+    e.n_streamed_layers = e.n_gpu_layers - n_resident
+    if e.n_streamed_layers < 0 { e.n_streamed_layers = 0 }
+    e.stream_plans = plans
+    e.streaming = has_plans
+    if has_plans {
+        if !e.io_helper.active {
+            e.io_helper = stream_io_helper_create()
+        }
+        $slot_bytes := ring_slot_bytes
+        if slot_bytes < 16 { slot_bytes = 16 }
+        e.stream_ring_bytes = slot_bytes * 2
+        e.ring_buf_idx = []int{}
+        e.ring_ptrs = []c_ptr{}
+        for _ in 0:2 {
+            $b := e.devices[0].buffer(slot_bytes, gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+            $p := ffi.null()
+            unsafe { p = e.devices[0].buffer_shared_ptr(&b) }
+            if ffi.is_null(p) {
+                close_buf_quiet($&b)
+                >> errors.new("gpu_metal: buffer_shared_ptr returned null for stream ring")
+            }
+            e.ring_buf_idx.push(e.bufs.len)
+            e.ring_ptrs.push(p)
+            e.bufs.push(b)
+        }
+        e.zero_copy_kq = false
+    }
+    << 0
+}
+
+pub fn (e &MetalEngine) start_initial_stream_prefetch() {
+    if !e.streaming || e.stream_plans.len < 1 || e.ring_ptrs.len < 1 { << }
+    unsafe {
+        ok0 := stream_prefetch_layer_async(&e.io_helper, e.stream_fd, &e.stream_plans[0], e.ring_ptrs[0], 0)
+        if ok0 && e.stream_plans.len >= 2 && e.ring_ptrs.len >= 2 {
+            _ := stream_prefetch_layer_async(&e.io_helper, e.stream_fd, &e.stream_plans[1], e.ring_ptrs[1], 1)
+        }
+    }
+}
+
+pub fn (e $&MetalEngine) enable_moe_cache(fd int, cache_slots int, slot_bytes int, exp_plans []StreamLayerPlan) int {
+    if e.devices.len == 0 { >> errors.new("gpu_metal: device closed") }
+    if cache_slots <= 0 { << 0 }
+    if e.stream_fd < 0 { e.stream_fd = fd }
+    if !e.io_helper.active {
+        e.io_helper = stream_io_helper_create()
+    }
+    $sb := slot_bytes
+    if sb < 16 { sb = 16 }
+    e.moe_cache_buf_idx = []int{}
+    e.moe_cache_ptrs = []c_ptr{}
+    for _ in 0:cache_slots {
+        $b := e.devices[0].buffer(sb, gpu.BUFFER_COMPUTE_STORAGE_READ) >>>
+        $p := ffi.null()
+        unsafe { p = e.devices[0].buffer_shared_ptr(&b) }
+        if ffi.is_null(p) {
+            close_buf_quiet($&b)
+            >> errors.new("gpu_metal: buffer_shared_ptr returned null for moe cache slot")
+        }
+        e.moe_cache_buf_idx.push(e.bufs.len)
+        e.moe_cache_ptrs.push(p)
+        e.bufs.push(b)
+    }
+    n_total := e.n_gpu_layers * e.spec.expert_count
+    state_bytes := 64 + cache_slots * 16 + n_total * 8
+    unsafe {
+        if !ffi.is_null(e.moe_cache_state) {
+            ffi.free(e.moe_cache_state)
+            e.moe_cache_state = ffi.null()
+        }
+        st := ffi.calloc(state_bytes)
+        if ffi.is_null(st) {
+            >> errors.new("gpu_metal: calloc failed for moe cache state")
+        }
+        ffi.write_i64(st, 0, 0)
+        ffi.write_i64(st, 8, 0)
+        ffi.write_i64(st, 16, 0)
+        ffi.write_i64(st, 24, cache_slots)
+        ffi.write_i64(st, 32, n_total)
+        for s in 0:cache_slots {
+            ffi.write_i64(st, 64 + s * 8, -1)
+            ffi.write_i64(st, 64 + cache_slots * 8 + s * 8, 0)
+        }
+        base_exp := 64 + cache_slots * 16
+        for k in 0:n_total {
+            ffi.write_i64(st, base_exp + k * 8, -1)
+        }
+        e.moe_cache_state = st
+    }
+    e.moe_expert_plans = exp_plans
+    e.moe_cache_slots = cache_slots
+    e.moe_cache_active = true
+    e.zero_copy_kq = false
+    << 0
+}
+
+fn pack_iq3s_bytes(b &MatrixBinding, rows int, cols int) int {
+    if b.kind != WK_IQ3_S || b.buf_idx < 0 || rows <= 0 || cols < 256 || (cols % 256) != 0 {
+        << 0
+    }
+    rg := (rows + 3) / 4
+    k64 := (cols / 256) * 4
+    << rg * k64 * 144
+}
+
+fn add_pack_job(jobs $&[]PackJob, total $&int, l int, slot int, b MatrixBinding, rows int, cols int) {
+    sz := pack_iq3s_bytes(&b, rows, cols)
+    if sz <= 0 { << }
+    off := *total
+    *total = ((off + sz + 15) / 16) * 16
+    jobs.push(PackJob{l: l, slot: slot, src: b, rows: rows, cols: cols, dst_off: off})
+}
+
+fn set_pk_slot(e $&MetalEngine, l int, slot int, b MatrixBinding) {
+    if slot == 0 { e.pk_wq_bind[l] = b }
+    else if slot == 1 { e.pk_wk_bind[l] = b }
+    else if slot == 2 { e.pk_wv_bind[l] = b }
+    else if slot == 3 { e.pk_wo_bind[l] = b }
+    else if slot == 4 { e.pk_w1_bind[l] = b }
+    else if slot == 5 { e.pk_w2_bind[l] = b }
+    else if slot == 6 { e.pk_w3_bind[l] = b }
+    else if slot == 7 { e.pk_ple_ig_bind[l] = b }
+    else if slot == 8 { e.pk_ple_pr_bind[l] = b }
+}
+
+fn pick_prefill_bind(orig MatrixBinding, pk MatrixBinding, use_pk bool) MatrixBinding {
+    if use_pk && pk.kind == WK_IQ3_P4K4 && pk.buf_idx >= 0 { << pk }
+    << orig
+}
+
+pub fn (e $&MetalEngine) pack_gpu_weights() int {
+    if !e.active || e.gpu_pack_active || e.n_gpu_layers <= 0 || e.devices.len == 0 { << 0 }
+    if e.streaming || e.moe_cache_active { << 0 }
+    dim := e.spec.dim
+    n_heads := e.spec.n_heads
+    $jobs := []PackJob{}
+    $total := 0
+    for l in 0:e.n_gpu_layers {
+        $hd_l := e.spec.head_dim
+        $n_kvh_l := e.spec.n_kv_heads
+        $wo_cols_l := e.spec.wo_cols
+        $has_kv_l := true
+        $k_eq_v_l := false
+        $hidden_l := e.spec.hidden_dim
+        if e.spec.is_gemma4 {
+            hd_l = e.layer_head_dim[l]
+            n_kvh_l = e.layer_n_kv_heads[l]
+            wo_cols_l = n_heads * hd_l
+            has_kv_l = e.spec.n_kv_layers <= 0 || l < e.spec.n_kv_layers
+            k_eq_v_l = e.layer_k_eq_v[l]
+            hidden_l = e.layer_hidden_dim[l]
+        }
+        q_dim_l := n_heads * hd_l
+        kv_dim_l := n_kvh_l * hd_l
+        add_pack_job($&jobs, $&total, l, 0, e.wq_bind[l], q_dim_l, dim)
+        if has_kv_l {
+            add_pack_job($&jobs, $&total, l, 1, e.wk_bind[l], kv_dim_l, dim)
+            if !k_eq_v_l {
+                add_pack_job($&jobs, $&total, l, 2, e.wv_bind[l], kv_dim_l, dim)
+            }
+        }
+        add_pack_job($&jobs, $&total, l, 3, e.wo_bind[l], dim, wo_cols_l)
+        if !e.layer_is_moe[l] {
+            add_pack_job($&jobs, $&total, l, 4, e.w1_bind[l], hidden_l, dim)
+            add_pack_job($&jobs, $&total, l, 5, e.w2_bind[l], dim, hidden_l)
+            add_pack_job($&jobs, $&total, l, 6, e.w3_bind[l], hidden_l, dim)
+        }
+        if e.spec.is_gemma4 && e.spec.n_embd_per_layer > 0 {
+            d_ple := e.spec.n_embd_per_layer
+            add_pack_job($&jobs, $&total, l, 7, e.ple_inp_gate_bind[l], d_ple, dim)
+            add_pack_job($&jobs, $&total, l, 8, e.ple_proj_bind_l[l], dim, d_ple)
+        }
+    }
+    if total <= 0 || jobs.len == 0 { << 0 }
+    rw := gpu.BUFFER_COMPUTE_STORAGE_READ | gpu.BUFFER_COMPUTE_STORAGE_WRITE
+    pk_buf := e.devices[0].buffer(total, rw) >>>
+    pk_buf_idx := e.bufs.len
+    e.bufs.push(pk_buf)
+    e.gpu_pack_buf_idx = pk_buf_idx
+
+    $enc := e.devices[0].command_encoder() >>>
+    $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+    $u := $&e.u_std
+    for i in 0:jobs.len {
+        j := &jobs[i]
+        zero_u(u, U_STD_BYTES)
+        set_u32(u, 0, j.src.off & 0xffffffff)
+        set_u32(u, 1, (j.src.off >> 32) & 0xffffffff)
+        set_u32(u, 2, j.dst_off & 0xffffffff)
+        set_u32(u, 3, (j.dst_off >> 32) & 0xffffffff)
+        set_u32(u, 4, j.rows)
+        nb := j.cols / 256
+        set_u32(u, 5, nb)
+        s_idx := j.src.buf_idx
+        _ := pass.pipeline(&e.pipes[PIPE_REPACK_IQ3S_P4K4]) >>>
+        _ := pass.read_buffer(0, &e.bufs[s_idx]) >>>
+        _ := pass.write_buffer(0, &e.bufs[pk_buf_idx]) >>>
+        _ := pass.uniform(0, u) >>>
+        _ := pass.dispatch(nb * 4, (j.rows + 3) / 4, 1) >>>
+    }
+    pass.end() >>>
+    $f := enc.submit() >>>
+    f.wait() >>>
+    _ := f.close() >>>
+
+    for i in 0:jobs.len {
+        j := &jobs[i]
+        set_pk_slot(e, j.l, j.slot, MatrixBinding{kind: WK_IQ3_P4K4, buf_idx: pk_buf_idx, off: j.dst_off})
+    }
+    e.gpu_pack_active = true
+    << 0
+}
+
+pub fn (e &MetalEngine) moe_cache_hits() int {
+    if !e.moe_cache_active || ffi.is_null(e.moe_cache_state) { << 0 }
+    unsafe { << int(ffi.read_i64(e.moe_cache_state, 8)) }
+}
+
+pub fn (e &MetalEngine) moe_cache_misses() int {
+    if !e.moe_cache_active || ffi.is_null(e.moe_cache_state) { << 0 }
+    unsafe { << int(ffi.read_i64(e.moe_cache_state, 16)) }
+}
+
+pub fn (e &MetalEngine) ring_buf_for_slot(slot int) int {
+    if slot < 0 || slot >= e.ring_buf_idx.len { << -1 }
+    << e.ring_buf_idx[slot]
+}
+
 fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
                                 x_buf_idx int, out_buf_idx int,
                                 rows int, cols int, m_cnt int,
                                 x_stride int, out_stride int, x_off int) int {
+    << e.encode_gemm_ex(pass, u_std, bind, x_buf_idx, out_buf_idx, rows, cols, m_cnt, x_stride, out_stride, x_off, 0) >>>
+}
+
+fn (e &MetalEngine) encode_gemm_ex(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
+                                   x_buf_idx int, out_buf_idx int,
+                                   rows int, cols int, m_cnt int,
+                                   x_stride int, out_stride int, x_off int, act_mode int) int {
+    << e.encode_gemm_ex_mode(pass, u_std, bind, x_buf_idx, out_buf_idx, rows, cols, m_cnt, x_stride, out_stride, x_off, act_mode, false) >>>
+}
+
+fn (e &MetalEngine) encode_gemm_hx(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
+                                   x_buf_idx int, out_buf_idx int,
+                                   rows int, cols int, m_cnt int,
+                                   x_stride int, out_stride int, x_off int, act_mode int) int {
+    << e.encode_gemm_ex_mode(pass, u_std, bind, x_buf_idx, out_buf_idx, rows, cols, m_cnt, x_stride, out_stride, x_off, act_mode, true) >>>
+}
+
+fn (e &MetalEngine) encode_gemm_ex_mode(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
+                                        x_buf_idx int, out_buf_idx int,
+                                        rows int, cols int, m_cnt int,
+                                        x_stride int, out_stride int, x_off int, act_mode int, x_f16 bool) int {
     zero_u(u_std, U_STD_BYTES)
     set_u32(u_std, 0, bind.off & 0xffffffff)
     set_u32(u_std, 1, (bind.off >> 32) & 0xffffffff)
@@ -655,7 +1298,7 @@ fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &Matri
     $col_or_nb := cols
     if bind.kind == WK_Q4_0_P4K4 || bind.kind == WK_Q8_0_P4K4 {
         col_or_nb = cols / 32
-    } else if bind.kind == WK_Q4_K || bind.kind == WK_Q5_K || bind.kind == WK_Q6_K || bind.kind == WK_IQ3_S {
+    } else if bind.kind == WK_Q4_K || bind.kind == WK_Q5_K || bind.kind == WK_Q6_K || bind.kind == WK_IQ3_S || bind.kind == WK_IQ3_P4K4 {
         col_or_nb = cols / 256
     }
     set_u32(u_std, 3, col_or_nb)
@@ -663,22 +1306,51 @@ fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &Matri
     set_u32(u_std, 5, x_stride)
     set_u32(u_std, 6, out_stride)
     set_u32(u_std, 7, x_off)
+    set_u32(u_std, 8, act_mode)
 
     use_mm := m_cnt >= 8
     use_mv := m_cnt == 1
+    use_mm32 := use_mm && (m_cnt <= 32 || rows <= 512)
+    use_iq3_tc4 := !use_mm && !use_mv && bind.kind == WK_IQ3_S && m_cnt <= 4 && col_or_nb > 1 && act_mode == 0 && ((x_off | x_stride) & 3) == 0
     $gx := 1
     $gy := 1
     if use_mm {
-        gx = clamp_groups((rows + 31) / 32)
-        gy = clamp_groups((m_cnt + 31) / 32)
+        if bind.kind == WK_F32 || use_mm32 {
+            gx = clamp_groups((rows + 31) / 32)
+            gy = clamp_groups((m_cnt + 31) / 32)
+        } else {
+            gx = clamp_groups((rows + 63) / 64)
+            gy = clamp_groups((m_cnt + 63) / 64)
+        }
     } else {
         gy = clamp_groups((m_cnt + 3) / 4)
+        if bind.kind == WK_Q6_K || bind.kind == WK_IQ3_S || bind.kind == WK_BF16 || (bind.kind == WK_Q4_K && (m_cnt >= 3 || (m_cnt == 2 && col_or_nb >= 6))) {
+            gy = clamp_groups((m_cnt + 7) / 8)
+        }
         if bind.kind == WK_Q4_0_P4K4 {
             if use_mv { gx = clamp_groups((rows + 31) / 32) }
             else { gx = clamp_groups((rows + 7) / 8) }
         } else if bind.kind == WK_Q8_0_P4K4 {
             gx = clamp_groups((rows + 15) / 16)
-        } else if bind.kind == WK_Q4_K || bind.kind == WK_Q6_K || bind.kind == WK_IQ3_S || bind.kind == WK_BF16 {
+        } else if bind.kind == WK_Q6_K {
+            if use_mv { gx = clamp_groups((rows + 3) / 4) }
+            else { gx = clamp_groups((rows + 3) / 4) }
+        } else if bind.kind == WK_IQ3_S {
+            if use_iq3_tc4 {
+                if col_or_nb >= 16 { gx = clamp_groups((rows + 1) / 2) }
+                else { gx = clamp_groups(rows) }
+                gy = 1
+            }
+            else if use_mv && col_or_nb >= 16 && rows <= 4096 { gx = clamp_groups((rows + 3) / 4) }
+            else if use_mv && col_or_nb > 1 { gx = clamp_groups((rows + 15) / 16) }
+            else if use_mv { gx = clamp_groups((rows + 15) / 16) }
+            else { gx = clamp_groups((rows + 3) / 4) }
+        } else if bind.kind == WK_Q4_K {
+            if use_mv && col_or_nb >= 8 && (bind.off & 15) == 0 && (x_off & 3) == 0 { gx = clamp_groups((rows + 1) / 2) }
+            else if use_mv && col_or_nb >= 8 && rows <= 4096 { gx = clamp_groups((rows + 3) / 4) }
+            else if use_mv { gx = clamp_groups((rows + 15) / 16) }
+            else { gx = clamp_groups((rows + 3) / 4) }
+        } else if bind.kind == WK_BF16 {
             if use_mv { gx = clamp_groups((rows + 15) / 16) }
             else { gx = clamp_groups((rows + 3) / 4) }
         } else {
@@ -694,7 +1366,8 @@ fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &Matri
         _ := pass.read_buffer(1, &e.bufs[x_buf_idx]) >>>
     } else if bind.kind == WK_Q4_0_P4K4 {
         $p := PIPE_GEMM_Q4
-        if use_mm { p = PIPE_GEMM_MM_Q4 }
+        if use_mm32 { p = PIPE_GEMM_MM32_Q4 }
+        else if use_mm { p = PIPE_GEMM_MM_Q4 }
         else if use_mv { p = PIPE_GEMV_Q4 }
         _ := pass.pipeline(&e.pipes[p]) >>>
         _ := pass.read_buffer(0, &e.bufs[BUF_W_Q4_QS]) >>>
@@ -702,7 +1375,8 @@ fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &Matri
         _ := pass.read_buffer(2, &e.bufs[x_buf_idx]) >>>
     } else if bind.kind == WK_Q8_0_P4K4 {
         $p := PIPE_GEMM_Q8
-        if use_mm { p = PIPE_GEMM_MM_Q8 }
+        if use_mm32 { p = PIPE_GEMM_MM32_Q8 }
+        else if use_mm { p = PIPE_GEMM_MM_Q8 }
         _ := pass.pipeline(&e.pipes[p]) >>>
         _ := pass.read_buffer(0, &e.bufs[BUF_W_Q8_QS]) >>>
         _ := pass.read_buffer(1, &e.bufs[BUF_W_Q8_SC]) >>>
@@ -710,21 +1384,42 @@ fn (e &MetalEngine) encode_gemm(pass &gpu.ComputePass, u_std $&[]u8, bind &Matri
     } else {
         $p := PIPE_GEMM_Q4K
         if bind.kind == WK_Q4_K {
-            if use_mm { p = PIPE_GEMM_MM_Q4K }
+            if x_f16 && use_mm32 { p = PIPE_GEMM_MM32_Q4K_HX }
+            else if x_f16 && use_mm { p = PIPE_GEMM_MM_Q4K_HX }
+            else if use_mm32 { p = PIPE_GEMM_MM32_Q4K }
+            else if use_mm { p = PIPE_GEMM_MM_Q4K }
+            else if use_mv && col_or_nb >= 8 && (bind.off & 15) == 0 && (x_off & 3) == 0 { p = PIPE_GEMV_Q4K_U4 }
+            else if use_mv && col_or_nb >= 8 && rows <= 4096 { p = PIPE_GEMV_Q4K_SK }
             else if use_mv { p = PIPE_GEMV_Q4K }
+            else if m_cnt >= 3 || (m_cnt == 2 && col_or_nb >= 6) { p = PIPE_GEMM_Q4K_TC8 }
         } else if bind.kind == WK_Q5_K {
-            if use_mm { p = PIPE_GEMM_MM_Q5K }
+            if use_mm32 { p = PIPE_GEMM_MM32_Q5K }
+            else if use_mm { p = PIPE_GEMM_MM_Q5K }
             else { p = PIPE_GEMM_Q5K }
         } else if bind.kind == WK_Q6_K {
-            if use_mm { p = PIPE_GEMM_MM_Q6K }
+            if use_mm32 { p = PIPE_GEMM_MM32_Q6K }
+            else if use_mm { p = PIPE_GEMM_MM_Q6K }
             else if use_mv { p = PIPE_GEMV_Q6K }
             else { p = PIPE_GEMM_Q6K }
         } else if bind.kind == WK_IQ3_S {
-            if use_mm { p = PIPE_GEMM_MM_IQ3S }
+            if x_f16 && use_mm32 { p = PIPE_GEMM_MM32_IQ3S_HX }
+            else if x_f16 && use_mm { p = PIPE_GEMM_MM_IQ3S_HX }
+            else if use_mm32 { p = PIPE_GEMM_MM32_IQ3S }
+            else if use_mm { p = PIPE_GEMM_MM_IQ3S }
+            else if use_iq3_tc4 && col_or_nb >= 16 { p = PIPE_GEMM_IQ3S_TC4_H4 }
+            else if use_iq3_tc4 { p = PIPE_GEMM_IQ3S_TC4 }
+            else if use_mv && col_or_nb >= 16 && rows <= 4096 { p = PIPE_GEMV_IQ3S_SK }
             else if use_mv { p = PIPE_GEMV_IQ3S }
+            else if col_or_nb == 1 { p = PIPE_GEMM_IQ3S_NB1 }
             else { p = PIPE_GEMM_IQ3S }
+        } else if bind.kind == WK_IQ3_P4K4 {
+            if x_f16 && use_mm32 { p = PIPE_GEMM_MM32_IQ3_P4K4_HX }
+            else if x_f16 { p = PIPE_GEMM_MM_IQ3_P4K4_HX }
+            else if use_mm32 { p = PIPE_GEMM_MM32_IQ3_P4K4 }
+            else { p = PIPE_GEMM_MM_IQ3_P4K4 }
         } else if bind.kind == WK_BF16 {
-            if use_mm { p = PIPE_GEMM_MM_BF16 }
+            if use_mm32 { p = PIPE_GEMM_MM32_BF16 }
+            else if use_mm { p = PIPE_GEMM_MM_BF16 }
             else if use_mv { p = PIPE_GEMV_BF16 }
             else { p = PIPE_GEMM_BF16 }
         }
@@ -782,6 +1477,100 @@ fn (e &MetalEngine) encode_gemv_qkv(pass &gpu.ComputePass, u_std $&[]u8,
     << 0
 }
 
+fn is_kq_mixed_kind(k int) bool {
+    << k == WK_IQ3_S || k == WK_Q4_K || k == WK_Q6_K
+}
+
+fn qkv_mixed_groups(rows int, k int) int {
+    << (rows + 15) / 16
+}
+
+fn (e &MetalEngine) encode_gemv_qkv_mixed(pass &gpu.ComputePass, u_std $&[]u8,
+                                          wq &MatrixBinding, wk &MatrixBinding, wv &MatrixBinding,
+                                          q_dim int, kv_dim int, cols int, k_eq_v bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, wq.off & 0xffffffff)
+    set_u32(u_std, 1, (wq.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, wk.off & 0xffffffff)
+    set_u32(u_std, 3, (wk.off >> 32) & 0xffffffff)
+    set_u32(u_std, 4, wv.off & 0xffffffff)
+    set_u32(u_std, 5, (wv.off >> 32) & 0xffffffff)
+    set_u32(u_std, 6, q_dim)
+    set_u32(u_std, 7, kv_dim)
+    set_u32(u_std, 8, cols / 256)
+    qg := qkv_mixed_groups(q_dim, wq.kind)
+    kg := qkv_mixed_groups(kv_dim, wk.kind)
+    $vg := 0
+    if !k_eq_v { vg = qkv_mixed_groups(kv_dim, wv.kind) }
+    set_u32(u_std, 9, qg)
+    set_u32(u_std, 10, kg)
+    $vk := 0
+    if !k_eq_v { vk = wv.kind & 255 }
+    kinds_packed := (wq.kind & 255) | ((wk.kind & 255) << 8) | (vk << 16)
+    set_u32(u_std, 11, kinds_packed)
+    gx := clamp_groups(qg + kg + vg)
+    b_idx := wq.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_GEMV_QKV_MIXED]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_Q]) >>>
+    _ := pass.write_buffer(1, &e.bufs[BUF_K]) >>>
+    _ := pass.write_buffer(2, &e.bufs[BUF_V]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_gemv_ple_gate_act_iq3s(pass &gpu.ComputePass, u_std $&[]u8,
+                                                   w &MatrixBinding, rows int, cols int, ple_off int) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w.off & 0xffffffff)
+    set_u32(u_std, 1, (w.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, rows)
+    set_u32(u_std, 3, cols / 256)
+    set_u32(u_std, 4, ple_off)
+    gx := clamp_groups((rows + 7) / 8)
+    b_idx := w.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_GEMV_PLE_GATE_IQ3S]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_X]) >>>
+    _ := pass.read_buffer(2, &e.bufs[BUF_PLE]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_PLE_TMP]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_gemm_mm32_ple_iq3_p4k4(pass &gpu.ComputePass, u_std $&[]u8,
+                                                  w &MatrixBinding, d_ple int, dim int,
+                                                  l int, m_cnt int, out_f16 bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w.off & 0xffffffff)
+    set_u32(u_std, 1, (w.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, d_ple)
+    set_u32(u_std, 3, dim / 256)
+    set_u32(u_std, 4, m_cnt)
+    set_u32(u_std, 5, dim)
+    set_u32(u_std, 6, d_ple)
+    set_u32(u_std, 7, 0)
+    set_u32(u_std, 8, e.spec.n_layers * d_ple)
+    set_u32(u_std, 9, l * d_ple)
+    $of16 := 0
+    if out_f16 { of16 = 1 }
+    set_u32(u_std, 10, of16)
+    gx := clamp_groups((d_ple + 31) / 32)
+    gy := clamp_groups((m_cnt + 31) / 32)
+    b_idx := w.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_GEMM_MM32_PLE_IQ3_P4K4]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_X]) >>>
+    _ := pass.read_buffer(2, &e.bufs[BUF_PLE]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_PLE_TMP]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, gy, 1) >>>
+    << 0
+}
+
 fn (e &MetalEngine) encode_gemv_gate_up_act(pass &gpu.ComputePass, u_std $&[]u8,
                                             w1 &MatrixBinding, w3 &MatrixBinding,
                                             rows int, cols int) int {
@@ -820,6 +1609,124 @@ fn (e &MetalEngine) encode_gemv_gate_up_act(pass &gpu.ComputePass, u_std $&[]u8,
     << 0
 }
 
+fn (e &MetalEngine) encode_gemm_mm_ffn_kq(pass &gpu.ComputePass, u_std $&[]u8,
+                                          w1 &MatrixBinding, w3 &MatrixBinding,
+                                          rows int, cols int, m_cnt int, xb_f16 bool, hb_f16 bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w1.off & 0xffffffff)
+    set_u32(u_std, 1, (w1.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, w3.off & 0xffffffff)
+    set_u32(u_std, 3, (w3.off >> 32) & 0xffffffff)
+    set_u32(u_std, 4, rows)
+    set_u32(u_std, 5, cols / 256)
+    set_u32(u_std, 6, m_cnt)
+    set_u32(u_std, 7, cols)
+    set_u32(u_std, 8, rows)
+    $geglu := 0
+    if e.spec.use_geglu { geglu = 1 }
+    set_u32(u_std, 9, geglu)
+    $hbf := 0
+    if hb_f16 { hbf = 1 }
+    set_u32(u_std, 10, hbf)
+    $p := PIPE_GEMM_MM_FFN_IQ3S
+    $gx := clamp_groups((m_cnt + 63) / 64)
+    if w1.kind == WK_Q4_K {
+        if xb_f16 {
+            p = PIPE_GEMM_MM_FFN_Q4K_HX
+            if m_cnt <= 32 {
+                p = PIPE_GEMM_MM32_FFN_Q4K_HX
+                gx = clamp_groups((m_cnt + 31) / 32)
+            }
+        } else {
+            p = PIPE_GEMM_MM_FFN_Q4K
+            if m_cnt <= 32 {
+                p = PIPE_GEMM_MM32_FFN_Q4K
+                gx = clamp_groups((m_cnt + 31) / 32)
+            }
+        }
+    } else if w1.kind == WK_IQ3_P4K4 {
+        if xb_f16 {
+            p = PIPE_GEMM_MM_FFN_IQ3_P4K4_HX
+            if m_cnt <= 32 {
+                p = PIPE_GEMM_MM32_FFN_IQ3_P4K4_HX
+                gx = clamp_groups((m_cnt + 31) / 32)
+            }
+        } else {
+            p = PIPE_GEMM_MM_FFN_IQ3_P4K4
+            if m_cnt <= 32 {
+                p = PIPE_GEMM_MM32_FFN_IQ3_P4K4
+                gx = clamp_groups((m_cnt + 31) / 32)
+            }
+        }
+    } else if m_cnt <= 32 {
+        p = PIPE_GEMM_MM32_FFN_IQ3S
+        gx = clamp_groups((m_cnt + 31) / 32)
+    }
+    gy := clamp_groups((rows + 31) / 32)
+    b_idx := w1.buf_idx
+    _ := pass.pipeline(&e.pipes[p]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_HB]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, gy, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_gemm_gate_up_act_q4_k_tc8(pass &gpu.ComputePass, u_std $&[]u8,
+                                                     w1 &MatrixBinding, w3 &MatrixBinding,
+                                                     rows int, cols int, m_cnt int) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w1.off & 0xffffffff)
+    set_u32(u_std, 1, (w1.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, w3.off & 0xffffffff)
+    set_u32(u_std, 3, (w3.off >> 32) & 0xffffffff)
+    set_u32(u_std, 4, rows)
+    set_u32(u_std, 5, cols / 256)
+    set_u32(u_std, 6, m_cnt)
+    set_u32(u_std, 7, cols)
+    set_u32(u_std, 8, rows)
+    $geglu := 0
+    if e.spec.use_geglu { geglu = 1 }
+    set_u32(u_std, 9, geglu)
+    gx := clamp_groups((rows + 3) / 4)
+    b_idx := w1.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_GEMM_GATE_UP_Q4K_TC8]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_HB]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_gemm_gate_up_act_iq3_s_tc8(pass &gpu.ComputePass, u_std $&[]u8,
+                                                      w1 &MatrixBinding, w3 &MatrixBinding,
+                                                      rows int, cols int, m_cnt int) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w1.off & 0xffffffff)
+    set_u32(u_std, 1, (w1.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, w3.off & 0xffffffff)
+    set_u32(u_std, 3, (w3.off >> 32) & 0xffffffff)
+    set_u32(u_std, 4, rows)
+    set_u32(u_std, 5, cols / 256)
+    set_u32(u_std, 6, m_cnt)
+    set_u32(u_std, 7, cols)
+    set_u32(u_std, 8, rows)
+    $geglu := 0
+    if e.spec.use_geglu { geglu = 1 }
+    set_u32(u_std, 9, geglu)
+    gx := clamp_groups((rows + 3) / 4)
+    b_idx := w1.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_GEMM_FFN_IQ3_S_TC8]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_HB]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
 fn (e &MetalEngine) encode_embed_rows_to_buf(pass &gpu.ComputePass, u_row $&[]u8, b &MatrixBinding,
                                              out_buf_idx int, dim int, scale f32,
                                              tokens &[]int, t_start int, m_cnt int) int {
@@ -832,7 +1739,10 @@ fn (e &MetalEngine) encode_embed_rows_to_buf(pass &gpu.ComputePass, u_row $&[]u8
     for t in 0:m_cnt {
         set_row_a(u_row, t, tokens[t_start + t])
     }
-    gx := clamp_groups((dim + 255) / 256)
+    $gx := clamp_groups((dim + 255) / 256)
+    if b.kind == WK_Q4_K || b.kind == WK_IQ3_S || b.kind == WK_Q6_K {
+        gx = clamp_groups(((dim + 3) / 4 + 255) / 256)
+    }
     if b.kind == WK_F32 {
         _ := pass.pipeline(&e.pipes[PIPE_EMBED_F32]) >>>
         _ := pass.read_buffer(0, &e.bufs[BUF_W_F32]) >>>
@@ -874,30 +1784,61 @@ fn (e &MetalEngine) encode_ple_precompute(pass &gpu.ComputePass, u_std $&[]u8, u
     pb := e.ple_proj_bind
     tb := e.ple_tok_bind
     e.encode_gemm(pass, u_std, &pb, BUF_X, BUF_PLE, ple_total, dim, m_cnt, dim, ple_total, 0) >>>
-    e.encode_embed_rows_to_buf(pass, u_row, &tb, BUF_PLE_TMP, ple_total, f32(math.sqrt(f64(d_ple))), tokens, t_start, m_cnt) >>>
-    zero_u(u_std, U_STD_BYTES)
-    set_u32(u_std, 0, d_ple)
-    set_u32(u_std, 1, n_layers)
-    set_u32(u_std, 2, m_cnt)
-    set_u32(u_std, 3, e.ple_proj_norm_off)
-    set_f32(u_std, 4, f32(e.spec.rms_eps))
-    set_f32(u_std, 5, f32(1.0 / math.sqrt(f64(dim))))
-    set_f32(u_std, 6, f32(0.7071067811865476))
-    _ := pass.pipeline(&e.pipes[PIPE_PLE_COMBINE]) >>>
-    _ := pass.read_buffer(0, &e.bufs[BUF_W_F32]) >>>
-    _ := pass.read_buffer(1, &e.bufs[BUF_PLE_TMP]) >>>
-    _ := pass.write_buffer(0, &e.bufs[BUF_PLE]) >>>
-    _ := pass.uniform(0, u_std) >>>
-    _ := pass.dispatch(n_layers, m_cnt, 1) >>>
+    if tb.kind == WK_Q6_K && tb.buf_idx >= 0 && d_ple == 256 && dim >= 512 && (e.ple_proj_norm_off & 3) == 0 && (tb.off & 1) == 0 {
+        zero_u(u_row, 64)
+        set_u32(u_row, 0, tb.off & 0xffffffff)
+        set_u32(u_row, 1, (tb.off >> 32) & 0xffffffff)
+        set_u32(u_row, 2, d_ple)
+        set_u32(u_row, 3, n_layers)
+        set_u32(u_row, 4, m_cnt)
+        set_u32(u_row, 5, e.ple_proj_norm_off)
+        set_f32(u_row, 6, f32(e.spec.rms_eps))
+        set_f32(u_row, 7, f32(1.0 / math.sqrt(f64(dim))))
+        set_f32(u_row, 8, f32(0.7071067811865476))
+        set_f32(u_row, 9, f32(math.sqrt(f64(d_ple))))
+        for t in 0:m_cnt {
+            set_row_a(u_row, t, tokens[t_start + t])
+        }
+        tb_idx := tb.buf_idx
+        _ := pass.pipeline(&e.pipes[PIPE_PLE_EMBED_COMBINE_Q6K]) >>>
+        _ := pass.read_buffer(0, &e.bufs[tb_idx]) >>>
+        _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
+        _ := pass.write_buffer(0, &e.bufs[BUF_PLE]) >>>
+        _ := pass.uniform(0, u_row) >>>
+        _ := pass.dispatch(n_layers, m_cnt, 1) >>>
+    } else {
+        e.encode_embed_rows_to_buf(pass, u_row, &tb, BUF_PLE_TMP, ple_total, f32(math.sqrt(f64(d_ple))), tokens, t_start, m_cnt) >>>
+        zero_u(u_std, U_STD_BYTES)
+        set_u32(u_std, 0, d_ple)
+        set_u32(u_std, 1, n_layers)
+        set_u32(u_std, 2, m_cnt)
+        set_u32(u_std, 3, e.ple_proj_norm_off)
+        set_f32(u_std, 4, f32(e.spec.rms_eps))
+        set_f32(u_std, 5, f32(1.0 / math.sqrt(f64(dim))))
+        set_f32(u_std, 6, f32(0.7071067811865476))
+        _ := pass.pipeline(&e.pipes[PIPE_PLE_COMBINE]) >>>
+        _ := pass.read_buffer(0, &e.bufs[BUF_W_F32]) >>>
+        _ := pass.read_buffer(1, &e.bufs[BUF_PLE_TMP]) >>>
+        _ := pass.write_buffer(0, &e.bufs[BUF_PLE]) >>>
+        _ := pass.uniform(0, u_std) >>>
+        _ := pass.dispatch(n_layers, m_cnt, 1) >>>
+    }
     << 0
 }
 
 fn (e &MetalEngine) encode_rmsnorm(pass &gpu.ComputePass, u_std $&[]u8, in_idx int, out_idx int, w_off int, dim int, m_cnt int) int {
+    << e.encode_rmsnorm_mode(pass, u_std, in_idx, out_idx, w_off, dim, m_cnt, false) >>>
+}
+
+fn (e &MetalEngine) encode_rmsnorm_mode(pass &gpu.ComputePass, u_std $&[]u8, in_idx int, out_idx int, w_off int, dim int, m_cnt int, xb_f16 bool) int {
     zero_u(u_std, U_STD_BYTES)
     set_u32(u_std, 0, dim)
     set_u32(u_std, 1, m_cnt)
     set_u32(u_std, 2, w_off)
     set_f32(u_std, 3, f32(e.spec.rms_eps))
+    $xbf := 0
+    if xb_f16 { xbf = 1 }
+    set_u32(u_std, 4, xbf)
     _ := pass.pipeline(&e.pipes[PIPE_RMSNORM]) >>>
     _ := pass.read_buffer(0, &e.bufs[in_idx]) >>>
     _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
@@ -919,6 +1860,98 @@ fn (e &MetalEngine) encode_rmsnorm_add(pass &gpu.ComputePass, u_std $&[]u8, rb_i
     _ := pass.pipeline(&e.pipes[PIPE_RMSNORM_ADD]) >>>
     _ := pass.read_buffer(0, &e.bufs[rb_idx]) >>>
     _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_X]) >>>
+    _ := pass.write_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(m_cnt, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_post_norm_add(pass &gpu.ComputePass, u_std $&[]u8, xb2_idx int, w_off int, dim int, m_cnt int, scale f32) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, dim)
+    set_u32(u_std, 1, m_cnt)
+    set_u32(u_std, 2, w_off)
+    set_f32(u_std, 3, f32(e.spec.rms_eps))
+    set_f32(u_std, 4, scale)
+    _ := pass.pipeline(&e.pipes[PIPE_POST_NORM_ADD]) >>>
+    _ := pass.read_buffer(0, &e.bufs[xb2_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_X]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(m_cnt, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_post_norm_add_pre_norm(pass &gpu.ComputePass, u_std $&[]u8, xb2_idx int, w_post_off int, w_pre_off int, dim int, m_cnt int, scale f32) int {
+    << e.encode_post_norm_add_pre_norm_mode(pass, u_std, xb2_idx, w_post_off, w_pre_off, dim, m_cnt, scale, false) >>>
+}
+
+fn (e &MetalEngine) encode_post_norm_add_pre_norm_mode(pass &gpu.ComputePass, u_std $&[]u8, xb2_idx int, w_post_off int, w_pre_off int, dim int, m_cnt int, scale f32, xb_f16 bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, dim)
+    set_u32(u_std, 1, m_cnt)
+    set_u32(u_std, 2, w_post_off)
+    set_f32(u_std, 3, f32(e.spec.rms_eps))
+    set_u32(u_std, 4, w_pre_off)
+    set_f32(u_std, 5, scale)
+    $xbf := 0
+    if xb_f16 { xbf = 1 }
+    set_u32(u_std, 6, xbf)
+    _ := pass.pipeline(&e.pipes[PIPE_POST_NORM_ADD_PRE_NORM]) >>>
+    _ := pass.read_buffer(0, &e.bufs[xb2_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_X]) >>>
+    _ := pass.write_buffer(1, &e.bufs[BUF_XB]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(m_cnt, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_post_norm_add_ple_gate_act_iq3s(pass &gpu.ComputePass, u_std $&[]u8,
+                                                             w &MatrixBinding, rows int, cols int, ple_off int,
+                                                             w_post_off int, scale f32) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, w.off & 0xffffffff)
+    set_u32(u_std, 1, (w.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, rows)
+    set_u32(u_std, 3, cols / 256)
+    set_u32(u_std, 4, ple_off)
+    set_u32(u_std, 5, w_post_off)
+    set_f32(u_std, 6, f32(e.spec.rms_eps))
+    set_f32(u_std, 7, scale)
+    gx := clamp_groups((rows + 7) / 8)
+    b_idx := w.buf_idx
+    _ := pass.pipeline(&e.pipes[PIPE_POST_NORM_PLE_GATE_IQ3S]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_X]) >>>
+    _ := pass.read_buffer(2, &e.bufs[BUF_XB2]) >>>
+    _ := pass.read_buffer(3, &e.bufs[BUF_W_F32]) >>>
+    _ := pass.read_buffer(4, &e.bufs[BUF_PLE]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_Q]) >>>
+    _ := pass.write_buffer(1, &e.bufs[BUF_PLE_TMP]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_post_norm_add_from_pre_norm_mode(pass &gpu.ComputePass, u_std $&[]u8,
+                                                            xb2_idx int, x_in_idx int, w_post_off int, w_pre_off int,
+                                                            dim int, m_cnt int, scale f32, xb_f16 bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, dim)
+    set_u32(u_std, 1, m_cnt)
+    set_u32(u_std, 2, w_post_off)
+    set_f32(u_std, 3, f32(e.spec.rms_eps))
+    set_u32(u_std, 4, w_pre_off)
+    set_f32(u_std, 5, scale)
+    $xbf := 0
+    if xb_f16 { xbf = 1 }
+    set_u32(u_std, 6, xbf)
+    _ := pass.pipeline(&e.pipes[PIPE_POST_NORM_ADD_FROM_PRE_NORM]) >>>
+    _ := pass.read_buffer(0, &e.bufs[xb2_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_W_F32]) >>>
+    _ := pass.read_buffer(2, &e.bufs[x_in_idx]) >>>
     _ := pass.write_buffer(0, &e.bufs[BUF_X]) >>>
     _ := pass.write_buffer(1, &e.bufs[BUF_XB]) >>>
     _ := pass.uniform(0, u_std) >>>
@@ -1009,19 +2042,22 @@ fn (e &MetalEngine) encode_kv_write(pass &gpu.ComputePass, u_row $&[]u8, l int, 
 fn (e &MetalEngine) encode_rope_qk_kv_write(pass &gpu.ComputePass, u_row $&[]u8,
                                             l_kv int, n_kv_write int, hd_l int, rd_l int,
                                             rcos_off int, rsin_off int, rtlen int, rtheta f64, kv_dim_buf int,
+                                            q_norm_off int, k_norm_off int, has_v_norm bool, k_eq_v bool,
                                             m_cnt int, row_pos &[]int, row_slot &[]int, off int) int {
     zero_u(u_row, 64)
-    set_u32(u_row, 0, e.spec.n_heads)
-    set_u32(u_row, 1, n_kv_write)
-    set_u32(u_row, 2, hd_l)
-    set_u32(u_row, 3, rd_l)
-    set_u32(u_row, 4, m_cnt)
+    set_u32(u_row, 0, (e.spec.n_heads & 65535) | (n_kv_write << 16))
+    set_u32(u_row, 1, (hd_l & 65535) | (rd_l << 16))
+    $flags := 0
+    if e.spec.rope_interleaved { flags = flags | (1 << 16) }
+    if has_v_norm { flags = flags | (1 << 17) }
+    if k_eq_v { flags = flags | (1 << 18) }
+    set_u32(u_row, 2, (m_cnt & 65535) | flags)
+    set_u32(u_row, 3, q_norm_off)
+    set_u32(u_row, 4, k_norm_off)
     set_u32(u_row, 5, rcos_off)
     set_u32(u_row, 6, rsin_off)
     set_u32(u_row, 7, rtlen)
-    $inter := 0
-    if e.spec.rope_interleaved { inter = 1 }
-    set_u32(u_row, 8, inter)
+    set_f32(u_row, 8, f32(e.spec.rms_eps))
     set_f32(u_row, 9, f32(rtheta))
     set_f32(u_row, 10, f32(e.spec.rope_freq_scale))
     set_u32(u_row, 11, l_kv)
@@ -1042,11 +2078,11 @@ fn (e &MetalEngine) encode_rope_qk_kv_write(pass &gpu.ComputePass, u_row $&[]u8,
     _ := pass.write_buffer(1, &e.bufs[BUF_KV_K]) >>>
     _ := pass.write_buffer(2, &e.bufs[BUF_KV_V]) >>>
     _ := pass.uniform(0, u_row) >>>
-    _ := pass.dispatch(e.spec.n_heads + n_kv_write, m_cnt, 1) >>>
+    _ := pass.dispatch(e.spec.n_heads + 2 * n_kv_write, m_cnt, 1) >>>
     << 0
 }
 
-fn (e &MetalEngine) encode_flash_attn(pass &gpu.ComputePass, u_row $&[]u8,
+fn (e &MetalEngine) encode_flash_attn(pass &gpu.ComputePass, u_std $&[]u8, u_row $&[]u8,
                                       kv_src_l int, hd_l int, kv_mul_l int, q_dim_l int,
                                       inv_scale_l f32, sw_l int,
                                       m_cnt int, row_pos &[]int, row_slot &[]int, off int) int {
@@ -1067,9 +2103,93 @@ fn (e &MetalEngine) encode_flash_attn(pass &gpu.ComputePass, u_row $&[]u8,
         set_row_a(u_row, t, row_pos[off + t])
         set_row_b(u_row, t, row_slot[off + t])
     }
+    if m_cnt == 1 && e.spec.n_heads > 0 && (hd_l == 128 || hd_l == 256 || hd_l == 512) && row_pos[off] >= 0 {
+        pos0 := row_pos[off]
+        $win_start := 0
+        if sw_l > 0 && pos0 >= sw_l { win_start = pos0 - sw_l + 1 }
+        kv_len := pos0 - win_start + 1
+        $sk_min := 96
+        if hd_l == 256 || hd_l == 512 { sk_min = 24 }
+        if kv_len >= sk_min {
+            $n_splits := 4
+            if kv_len >= 384 { n_splits = 16 }
+            fa_ml_floats := ((e.spec.n_heads * 32 + 15) / 16) * 16
+            set_u32(u_row, 12, fa_ml_floats)
+            set_u32(u_row, 13, n_splits)
+            $p1 := PIPE_FA_SPLITK_P1_F32
+            $gx_sk := e.spec.n_heads
+            if e.spec.kv_f16 && n_splits == 16 && (kv_mul_l & 3) == 0 && (e.spec.n_heads & 3) == 0 && (hd_l == 256 || hd_l == 512) {
+                if hd_l == 256 { p1 = PIPE_FA_SPLITK_GQA4_D256_F16 }
+                else { p1 = PIPE_FA_SPLITK_GQA4_D512_F16 }
+                gx_sk = e.spec.n_heads / 4
+            } else if e.spec.kv_f16 {
+                p1 = PIPE_FA_SPLITK_P1_F16
+            }
+            _ := pass.pipeline(&e.pipes[p1]) >>>
+            _ := pass.read_buffer(0, &e.bufs[BUF_Q]) >>>
+            _ := pass.read_buffer(1, &e.bufs[BUF_KV_K]) >>>
+            _ := pass.read_buffer(2, &e.bufs[BUF_KV_V]) >>>
+            _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+            _ := pass.uniform(0, u_row) >>>
+            _ := pass.dispatch(gx_sk, n_splits, 1) >>>
+            zero_u(u_std, U_STD_BYTES)
+            set_u32(u_std, 0, hd_l)
+            set_u32(u_std, 1, n_splits)
+            set_u32(u_std, 2, fa_ml_floats)
+            _ := pass.pipeline(&e.pipes[PIPE_FA_SPLITK_P2]) >>>
+            _ := pass.read_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+            _ := pass.write_buffer(0, &e.bufs[BUF_XB]) >>>
+            _ := pass.uniform(0, u_std) >>>
+            _ := pass.dispatch(e.spec.n_heads, 1, 1) >>>
+            << 0
+        }
+    }
+    can_mma := m_cnt >= 64 && hd_l >= 64 && hd_l <= 512 && (hd_l & 63) == 0
+    $same_slot_mono := true
+    if can_mma {
+        s0 := row_slot[off]
+        for t in 1:m_cnt {
+            if row_slot[off + t] != s0 || row_pos[off + t] < row_pos[off + t - 1] {
+                same_slot_mono = false
+                <-
+            }
+        }
+    }
     $p := PIPE_FLASH_ATTN
-    if hd_l <= 128 {
+    $gx := e.spec.n_heads
+    $gy := m_cnt
+    if can_mma && same_slot_mono {
+        if hd_l <= 256 {
+            if !e.spec.kv_f16 && kv_mul_l == 8 {
+                p = PIPE_FLASH_ATTN_MMA_GQA16_F32
+                gx = e.spec.n_heads / 8
+                gy = (m_cnt + 1) / 2
+            } else {
+                if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_MMA_Q16_F16 }
+                else { p = PIPE_FLASH_ATTN_MMA_Q16_F32 }
+                gy = (m_cnt + 7) / 8
+            }
+        } else {
+            if kv_mul_l == 8 {
+                if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_MMA_GQA16_F16 }
+                else { p = PIPE_FLASH_ATTN_MMA_GQA16_F32 }
+                gx = e.spec.n_heads / 8
+                gy = (m_cnt + 1) / 2
+            } else if kv_mul_l == 4 && e.spec.kv_f16 && m_cnt <= 256 {
+                p = PIPE_FLASH_ATTN_MMA_GQA_D512_F16
+                gx = e.spec.n_heads / 4
+                gy = (m_cnt + 1) / 2
+            } else {
+                if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_MMA_Q8_F16 }
+                else { p = PIPE_FLASH_ATTN_MMA_Q8_F32 }
+                gy = (m_cnt + 7) / 8
+            }
+        }
+    } else if hd_l <= 128 {
         if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_D128_F16 }
+    } else if hd_l <= 256 {
+        if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_D256_F16 }
+        else { p = PIPE_FLASH_ATTN_D256_F32 }
     } else {
         if e.spec.kv_f16 { p = PIPE_FLASH_ATTN_WIDE_F16 }
         else { p = PIPE_FLASH_ATTN_WIDE_F32 }
@@ -1080,7 +2200,7 @@ fn (e &MetalEngine) encode_flash_attn(pass &gpu.ComputePass, u_row $&[]u8,
     _ := pass.read_buffer(2, &e.bufs[BUF_KV_V]) >>>
     _ := pass.write_buffer(0, &e.bufs[BUF_XB]) >>>
     _ := pass.uniform(0, u_row) >>>
-    _ := pass.dispatch(e.spec.n_heads, m_cnt, 1) >>>
+    _ := pass.dispatch(gx, gy, 1) >>>
     << 0
 }
 
@@ -1152,166 +2272,940 @@ fn (e &MetalEngine) encode_ffn_act(pass &gpu.ComputePass, u_std $&[]u8, total in
     << 0
 }
 
-fn (e &MetalEngine) encode_softcap_argmax(pass &gpu.ComputePass, u_std $&[]u8, row_idx int) int {
+fn (e &MetalEngine) encode_gemv_q6k_argmax(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
+                                            x_buf_idx int, rows int, cols int, x_off int) int {
+    $n_parts := (rows + 7) / 8
+    if n_parts < 1 { n_parts = 1 }
+    if n_parts > 2048 { n_parts = 2048 }
+    b_idx := bind.buf_idx
     zero_u(u_std, U_STD_BYTES)
-    set_u32(u_std, 0, e.spec.vocab_size)
-    set_f32(u_std, 1, f32(e.spec.logit_softcap))
-    set_u32(u_std, 2, row_idx)
-    _ := pass.pipeline(&e.pipes[PIPE_ARGMAX]) >>>
-    _ := pass.write_buffer(0, &e.bufs[BUF_LOGITS]) >>>
-    _ := pass.write_buffer(1, &e.bufs[BUF_ARGMAX]) >>>
+    set_u32(u_std, 0, bind.off & 0xffffffff)
+    set_u32(u_std, 1, (bind.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, rows)
+    set_u32(u_std, 3, cols / 256)
+    set_u32(u_std, 4, x_off)
+    set_f32(u_std, 5, f32(e.spec.logit_softcap))
+    set_u32(u_std, 6, e.argmax_scratch_u32)
+    _ := pass.pipeline(&e.pipes[PIPE_GEMV_Q6K_ARGMAX]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[x_buf_idx]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(n_parts, 1, 1) >>>
+
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, n_parts)
+    set_u32(u_std, 2, 0)
+    set_u32(u_std, 4, e.argmax_scratch_u32)
+    _ := pass.pipeline(&e.pipes[PIPE_ARGMAX_P2]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
     _ := pass.uniform(0, u_std) >>>
     _ := pass.dispatch(1, 1, 1) >>>
     << 0
 }
 
-fn (e &MetalEngine) encode_layers(pass &gpu.ComputePass, u_std $&[]u8, u_row $&[]u8, m_cnt int,
-                                  row_pos &[]int, row_slot &[]int, row_off int) int {
+fn (e &MetalEngine) encode_gemm_q6k_argmax_tc8(pass &gpu.ComputePass, u_std $&[]u8, bind &MatrixBinding,
+                                               x_buf_idx int, rows int, cols int, m_cnt int) int {
+    use_tc4 := m_cnt <= 4 && cols <= 1536 && (cols & 3) == 0
+    $n_parts := (rows + 3) / 4
+    $max_parts := 512
+    $pipe_idx := PIPE_GEMM_Q6K_ARGMAX_TC8
+    if use_tc4 {
+        n_parts = (rows + 7) / 8
+        max_parts = 1024
+        pipe_idx = PIPE_GEMM_Q6K_ARGMAX_TC4
+    }
+    if n_parts < 1 { n_parts = 1 }
+    if n_parts > max_parts { n_parts = max_parts }
+    b_idx := bind.buf_idx
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, bind.off & 0xffffffff)
+    set_u32(u_std, 1, (bind.off >> 32) & 0xffffffff)
+    set_u32(u_std, 2, rows)
+    set_u32(u_std, 3, cols / 256)
+    set_u32(u_std, 4, m_cnt)
+    set_f32(u_std, 5, f32(e.spec.logit_softcap))
+    set_u32(u_std, 6, e.argmax_scratch_u32)
+    set_u32(u_std, 7, cols)
+    _ := pass.pipeline(&e.pipes[pipe_idx]) >>>
+    _ := pass.read_buffer(0, &e.bufs[b_idx]) >>>
+    _ := pass.read_buffer(1, &e.bufs[x_buf_idx]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(n_parts, 1, 1) >>>
+
+    for t in 0:m_cnt {
+        zero_u(u_std, U_STD_BYTES)
+        set_u32(u_std, 0, n_parts)
+        set_u32(u_std, 2, t)
+        set_u32(u_std, 4, e.argmax_scratch_u32 + t * n_parts * 2)
+        _ := pass.pipeline(&e.pipes[PIPE_ARGMAX_P2]) >>>
+        _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+        _ := pass.uniform(0, u_std) >>>
+        _ := pass.dispatch(1, 1, 1) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) encode_softcap_argmax(pass &gpu.ComputePass, u_std $&[]u8, row_idx int, write_softcap bool) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, e.spec.vocab_size)
+    set_f32(u_std, 1, f32(e.spec.logit_softcap))
+    set_u32(u_std, 2, row_idx)
+    $wsc := 0
+    if write_softcap { wsc = 1 }
+    set_u32(u_std, 3, wsc)
+    set_u32(u_std, 4, e.argmax_scratch_u32)
+    _ := pass.pipeline(&e.pipes[PIPE_ARGMAX]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_LOGITS]) >>>
+    _ := pass.write_buffer(1, &e.bufs[BUF_ARGMAX]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(64, 1, 1) >>>
+
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, 64)
+    set_u32(u_std, 2, row_idx)
+    set_u32(u_std, 4, e.argmax_scratch_u32)
+    _ := pass.pipeline(&e.pipes[PIPE_ARGMAX_P2]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_ARGMAX]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(1, 1, 1) >>>
+    << 0
+}
+
+fn kind_supports_mm_hx(k int) bool {
+    << k == WK_IQ3_P4K4 || k == WK_IQ3_S || k == WK_Q4_K
+}
+
+fn (e &MetalEngine) layer_attn_uses_xb_f16(l int, m_cnt int) bool {
+    if m_cnt < 8 || (!e.spec.has_post_norms && l > 0) { << false }
+    if l > 0 && e.spec.has_post_norms && e.layer_is_moe[l - 1] { }
+    $has_kv_l := true
+    $k_eq_v_l := false
+    if e.spec.is_gemma4 {
+        has_kv_l = e.spec.n_kv_layers <= 0 || l < e.spec.n_kv_layers
+        k_eq_v_l = e.layer_k_eq_v[l]
+    }
+    use_pk := e.gpu_pack_active && m_cnt >= 8
+    wq_b := pick_prefill_bind(e.wq_bind[l], e.pk_wq_bind[l], use_pk)
+    if !kind_supports_mm_hx(wq_b.kind) { << false }
+    if has_kv_l {
+        wk_b := pick_prefill_bind(e.wk_bind[l], e.pk_wk_bind[l], use_pk)
+        if !kind_supports_mm_hx(wk_b.kind) { << false }
+        if !k_eq_v_l {
+            wv_b := pick_prefill_bind(e.wv_bind[l], e.pk_wv_bind[l], use_pk)
+            if !kind_supports_mm_hx(wv_b.kind) { << false }
+        }
+    }
+    << true
+}
+
+fn (e &MetalEngine) layer_ffn_uses_xb_f16(l int, m_cnt int) bool {
+    if m_cnt < 8 || !e.spec.has_post_norms || e.layer_is_moe[l] { << false }
+    use_pk := e.gpu_pack_active && m_cnt >= 8
+    w1 := pick_prefill_bind(e.w1_bind[l], e.pk_w1_bind[l], use_pk)
+    w3 := pick_prefill_bind(e.w3_bind[l], e.pk_w3_bind[l], use_pk)
+    if w1.buf_idx < 0 || w1.buf_idx != w3.buf_idx || w1.kind != w3.kind { << false }
+    << w1.kind == WK_IQ3_P4K4 || w1.kind == WK_Q4_K
+}
+
+fn (e &MetalEngine) encode_layer_attn(pass &gpu.ComputePass, u_std $&[]u8, u_row $&[]u8,
+                                      l int, m_cnt int,
+                                      row_pos &[]int, row_slot &[]int, row_off int) int {
     dim := e.spec.dim
     n_heads := e.spec.n_heads
+    $hd_l := e.spec.head_dim
+    $n_kvh_l := e.spec.n_kv_heads
+    $q_dim_l := e.spec.q_dim
+    $kv_dim_l := e.spec.kv_dim
+    $wo_cols_l := e.spec.wo_cols
+    $has_kv_l := true
+    $kv_src_l := l
+    $k_eq_v_l := false
+    $sw_l := e.spec.sliding_window
+    $rd_l := e.spec.rope_dim
+    $rcos_l := e.rope_cos_off
+    $rsin_l := e.rope_sin_off
+    $rtlen_l := e.spec.rope_table_len
+    $rtheta_l := e.spec.rope_theta
+    if e.spec.is_gemma4 {
+        hd_l = e.layer_head_dim[l]
+        n_kvh_l = e.layer_n_kv_heads[l]
+        q_dim_l = n_heads * hd_l
+        kv_dim_l = n_kvh_l * hd_l
+        wo_cols_l = q_dim_l
+        has_kv_l = e.spec.n_kv_layers <= 0 || l < e.spec.n_kv_layers
+        kv_src_l = e.layer_kv_source[l]
+        k_eq_v_l = e.layer_k_eq_v[l]
+        if e.layer_is_swa[l] {
+            sw_l = e.spec.sliding_window
+            rd_l = e.spec.rope_dim_swa
+            rcos_l = e.rope_cos_swa_off
+            rsin_l = e.rope_sin_swa_off
+            rtlen_l = e.spec.rope_table_len_swa
+            rtheta_l = e.spec.rope_theta_swa
+        } else {
+            sw_l = 0
+            rd_l = e.spec.rope_dim
+        }
+    }
+    kv_mul_l := n_heads / n_kvh_l
+    $inv_scale_l := f32(1.0 / math.sqrt(f64(hd_l)))
+    if e.spec.attn_scale > f32(0) { inv_scale_l = e.spec.attn_scale }
+    total_dim := m_cnt * dim
+
+    attn_xb_f16 := e.layer_attn_uses_xb_f16(l, m_cnt)
+    need_attn_norm := !(l > 0 && e.spec.has_post_norms && !e.layer_is_moe[l - 1])
+    if e.spec.has_post_norms || e.spec.is_gemma4 {
+        if need_attn_norm {
+            e.encode_rmsnorm_mode(pass, u_std, BUF_X, BUF_XB, e.attn_norm_off[l], dim, m_cnt, attn_xb_f16) >>>
+        }
+    } else if l == 0 {
+        e.encode_rmsnorm_mode(pass, u_std, BUF_X, BUF_XB, e.attn_norm_off[l], dim, m_cnt, attn_xb_f16) >>>
+    } else {
+        e.encode_rmsnorm_add(pass, u_std, BUF_XB2, e.attn_norm_off[l], m_cnt, true) >>>
+    }
+    use_pk := e.gpu_pack_active && m_cnt >= 8
+    wq_b := pick_prefill_bind(e.wq_bind[l], e.pk_wq_bind[l], use_pk)
+    wk_b := pick_prefill_bind(e.wk_bind[l], e.pk_wk_bind[l], use_pk)
+    wv_b := pick_prefill_bind(e.wv_bind[l], e.pk_wv_bind[l], use_pk)
+    qkv_bias_v := e.spec.has_qkv_bias && e.bv_off[l] >= 0
+    can_qkv_mixed := m_cnt == 1 && has_kv_l && (!k_eq_v_l || !qkv_bias_v) && wq_b.buf_idx >= 0 && wq_b.buf_idx == wk_b.buf_idx && (k_eq_v_l || wq_b.buf_idx == wv_b.buf_idx) && is_kq_mixed_kind(wq_b.kind) && is_kq_mixed_kind(wk_b.kind) && (k_eq_v_l || is_kq_mixed_kind(wv_b.kind))
+    if m_cnt == 1 && has_kv_l && !k_eq_v_l && wq_b.kind == wk_b.kind && wk_b.kind == wv_b.kind && wq_b.buf_idx == wk_b.buf_idx && wk_b.buf_idx == wv_b.buf_idx && wq_b.kind == WK_Q4_0_P4K4 {
+        e.encode_gemv_qkv(pass, u_std, &wq_b, &wk_b, &wv_b, q_dim_l, kv_dim_l, dim) >>>
+    } else if can_qkv_mixed {
+        e.encode_gemv_qkv_mixed(pass, u_std, &wq_b, &wk_b, &wv_b, q_dim_l, kv_dim_l, dim, k_eq_v_l) >>>
+    } else if attn_xb_f16 {
+        e.encode_gemm_hx(pass, u_std, &wq_b, BUF_XB, BUF_Q, q_dim_l, dim, m_cnt, dim, q_dim_l, 0, 0) >>>
+        if has_kv_l {
+            e.encode_gemm_hx(pass, u_std, &wk_b, BUF_XB, BUF_K, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0, 0) >>>
+            if !k_eq_v_l {
+                e.encode_gemm_hx(pass, u_std, &wv_b, BUF_XB, BUF_V, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0, 0) >>>
+            } else if e.spec.has_qkv_bias && e.bv_off[l] >= 0 {
+                e.encode_vcopy(pass, u_std, BUF_K, BUF_V, m_cnt * kv_dim_l) >>>
+            }
+        }
+    } else {
+        e.encode_gemm(pass, u_std, &wq_b, BUF_XB, BUF_Q, q_dim_l, dim, m_cnt, dim, q_dim_l, 0) >>>
+        if has_kv_l {
+            e.encode_gemm(pass, u_std, &wk_b, BUF_XB, BUF_K, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0) >>>
+            if !k_eq_v_l {
+                e.encode_gemm(pass, u_std, &wv_b, BUF_XB, BUF_V, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0) >>>
+            } else if e.spec.has_qkv_bias && e.bv_off[l] >= 0 {
+                e.encode_vcopy(pass, u_std, BUF_K, BUF_V, m_cnt * kv_dim_l) >>>
+            }
+        }
+    }
+    $use_k_eq_v := k_eq_v_l
+    if e.spec.has_qkv_bias {
+        e.encode_bias_add(pass, u_std, BUF_Q, e.bq_off[l], q_dim_l, m_cnt) >>>
+        if has_kv_l {
+            e.encode_bias_add(pass, u_std, BUF_K, e.bk_off[l], kv_dim_l, m_cnt) >>>
+            if !k_eq_v_l || e.bv_off[l] >= 0 {
+                e.encode_bias_add(pass, u_std, BUF_V, e.bv_off[l], kv_dim_l, m_cnt) >>>
+                if k_eq_v_l { use_k_eq_v = false }
+            }
+        }
+    }
+    $qn_off := -1
+    $kn_off := -1
+    if e.spec.has_qk_norm {
+        if e.q_norm_off[l] >= 0 { qn_off = e.q_norm_off[l] }
+        if has_kv_l && e.k_norm_off[l] >= 0 { kn_off = e.k_norm_off[l] }
+    }
+    vn_flag := e.spec.has_v_norm && has_kv_l
+    $n_kv_write := 0
+    if has_kv_l { n_kv_write = n_kvh_l }
+    e.encode_rope_qk_kv_write(pass, u_row, kv_src_l, n_kv_write, hd_l, rd_l, rcos_l, rsin_l, rtlen_l, rtheta_l, e.spec.kv_dim, qn_off, kn_off, vn_flag, use_k_eq_v, m_cnt, row_pos, row_slot, row_off) >>>
+    e.encode_flash_attn(pass, u_std, u_row, kv_src_l, hd_l, kv_mul_l, q_dim_l, inv_scale_l, sw_l, m_cnt, row_pos, row_slot, row_off) >>>
+
+    wo_b := pick_prefill_bind(e.wo_bind[l], e.pk_wo_bind[l], use_pk)
+    e.encode_gemm(pass, u_std, &wo_b, BUF_XB, BUF_XB2, dim, wo_cols_l, m_cnt, q_dim_l, dim, 0) >>>
+    if e.spec.has_post_norms {
+        e.encode_post_norm_add_pre_norm_mode(pass, u_std, BUF_XB2, e.post_attn_norm_off[l], e.ffn_norm_off[l], dim, m_cnt, f32(1.0), e.layer_ffn_uses_xb_f16(l, m_cnt)) >>>
+    } else {
+        e.encode_rmsnorm_add(pass, u_std, BUF_XB2, e.ffn_norm_off[l], m_cnt, true) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) encode_layer_dense_ffn(pass &gpu.ComputePass, u_std $&[]u8, l int, m_cnt int) int {
+    dim := e.spec.dim
+    $hidden_l := e.spec.hidden_dim
+    if e.spec.is_gemma4 { hidden_l = e.layer_hidden_dim[l] }
+    total_h := m_cnt * hidden_l
+
+    use_pk := e.gpu_pack_active && m_cnt >= 8
+    w1_b := pick_prefill_bind(e.w1_bind[l], e.pk_w1_bind[l], use_pk)
+    w3_b := pick_prefill_bind(e.w3_bind[l], e.pk_w3_bind[l], use_pk)
+    w2_b := pick_prefill_bind(e.w2_bind[l], e.pk_w2_bind[l], use_pk)
+    can_ffn_kq := m_cnt >= 8 && w1_b.kind == w3_b.kind && w1_b.buf_idx == w3_b.buf_idx && (w1_b.kind == WK_IQ3_S || w1_b.kind == WK_Q4_K || w1_b.kind == WK_IQ3_P4K4)
+    can_hb_f16 := can_ffn_kq && (w2_b.kind == WK_IQ3_P4K4 || w2_b.kind == WK_IQ3_S || w2_b.kind == WK_Q4_K)
+    if m_cnt == 1 && w1_b.kind == w3_b.kind && w1_b.buf_idx == w3_b.buf_idx && (w1_b.kind == WK_Q4_0_P4K4 || w1_b.kind == WK_Q4_K || w1_b.kind == WK_IQ3_S) {
+        e.encode_gemv_gate_up_act(pass, u_std, &w1_b, &w3_b, hidden_l, dim) >>>
+    } else if can_ffn_kq {
+        e.encode_gemm_mm_ffn_kq(pass, u_std, &w1_b, &w3_b, hidden_l, dim, m_cnt, e.layer_ffn_uses_xb_f16(l, m_cnt), can_hb_f16) >>>
+    } else if m_cnt >= 3 && m_cnt < 8 && w1_b.kind == WK_Q4_K && w3_b.kind == WK_Q4_K && w1_b.buf_idx >= 0 && w1_b.buf_idx == w3_b.buf_idx && ((w1_b.off | w3_b.off) & 3) == 0 && (dim & 3) == 0 {
+        e.encode_gemm_gate_up_act_q4_k_tc8(pass, u_std, &w1_b, &w3_b, hidden_l, dim, m_cnt) >>>
+    } else if m_cnt >= 2 && m_cnt < 8 && w1_b.kind == WK_IQ3_S && w3_b.kind == WK_IQ3_S && w1_b.buf_idx >= 0 && w1_b.buf_idx == w3_b.buf_idx && (dim & 3) == 0 {
+        e.encode_gemm_gate_up_act_iq3_s_tc8(pass, u_std, &w1_b, &w3_b, hidden_l, dim, m_cnt) >>>
+    } else if m_cnt >= 8 || (m_cnt >= 5 && (w3_b.kind == WK_Q4_K || w3_b.kind == WK_Q6_K || w3_b.kind == WK_IQ3_S)) {
+        $act_mode := 1
+        if e.spec.use_geglu { act_mode = 2 }
+        e.encode_gemm(pass, u_std, &w1_b, BUF_XB, BUF_HB, hidden_l, dim, m_cnt, dim, hidden_l, 0) >>>
+        e.encode_gemm_ex(pass, u_std, &w3_b, BUF_XB, BUF_HB, hidden_l, dim, m_cnt, dim, hidden_l, 0, act_mode) >>>
+    } else {
+        e.encode_gemm(pass, u_std, &w1_b, BUF_XB, BUF_HB, hidden_l, dim, m_cnt, dim, hidden_l, 0) >>>
+        e.encode_gemm(pass, u_std, &w3_b, BUF_XB, BUF_HB2, hidden_l, dim, m_cnt, dim, hidden_l, 0) >>>
+        e.encode_ffn_act(pass, u_std, total_h) >>>
+    }
+    if can_hb_f16 {
+        e.encode_gemm_hx(pass, u_std, &w2_b, BUF_HB, BUF_XB2, dim, hidden_l, m_cnt, hidden_l, dim, 0, 0) >>>
+    } else {
+        e.encode_gemm(pass, u_std, &w2_b, BUF_HB, BUF_XB2, dim, hidden_l, m_cnt, hidden_l, dim, 0) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) encode_layer_post_ffn(pass &gpu.ComputePass, u_std $&[]u8, l int, m_cnt int) int {
+    dim := e.spec.dim
     total_dim := m_cnt * dim
     full_offload := e.n_gpu_layers == e.spec.n_layers
-
-    for l in 0:e.n_gpu_layers {
-        $hd_l := e.spec.head_dim
-        $n_kvh_l := e.spec.n_kv_heads
-        $q_dim_l := e.spec.q_dim
-        $kv_dim_l := e.spec.kv_dim
-        $wo_cols_l := e.spec.wo_cols
-        $hidden_l := e.spec.hidden_dim
-        $has_kv_l := true
-        $kv_src_l := l
-        $k_eq_v_l := false
-        $sw_l := e.spec.sliding_window
-        $rd_l := e.spec.rope_dim
-        $rcos_l := e.rope_cos_off
-        $rsin_l := e.rope_sin_off
-        $rtlen_l := e.spec.rope_table_len
-        $rtheta_l := e.spec.rope_theta
-        $los := f32(1.0)
-        if e.spec.is_gemma4 {
-            hd_l = e.layer_head_dim[l]
-            n_kvh_l = e.layer_n_kv_heads[l]
-            q_dim_l = n_heads * hd_l
-            kv_dim_l = n_kvh_l * hd_l
-            wo_cols_l = q_dim_l
-            hidden_l = e.layer_hidden_dim[l]
-            has_kv_l = e.spec.n_kv_layers <= 0 || l < e.spec.n_kv_layers
-            kv_src_l = e.layer_kv_source[l]
-            k_eq_v_l = e.layer_k_eq_v[l]
-            los = e.layer_output_scale[l]
-            if e.layer_is_swa[l] {
-                sw_l = e.spec.sliding_window
-                rd_l = e.spec.rope_dim_swa
-                rcos_l = e.rope_cos_swa_off
-                rsin_l = e.rope_sin_swa_off
-                rtlen_l = e.spec.rope_table_len_swa
-                rtheta_l = e.spec.rope_theta_swa
-            } else {
-                sw_l = 0
-                rd_l = e.spec.rope_dim
-            }
+    $los := f32(1.0)
+    if e.spec.is_gemma4 { los = e.layer_output_scale[l] }
+    $next_norm_off := -1
+    if e.spec.has_post_norms && !e.layer_is_moe[l] {
+        if l + 1 < e.n_gpu_layers {
+            next_norm_off = e.attn_norm_off[l + 1]
+        } else if full_offload && e.final_norm_off >= 0 {
+            next_norm_off = e.final_norm_off
         }
-        kv_mul_l := n_heads / n_kvh_l
-        $inv_scale_l := f32(1.0 / math.sqrt(f64(hd_l)))
-        if e.spec.attn_scale > f32(0) { inv_scale_l = e.spec.attn_scale }
-        total_h := m_cnt * hidden_l
-
-        if l == 0 || e.spec.has_post_norms || e.spec.is_gemma4 {
-            e.encode_rmsnorm(pass, u_std, BUF_X, BUF_XB, e.attn_norm_off[l], dim, m_cnt) >>>
-        } else {
-            e.encode_rmsnorm_add(pass, u_std, BUF_XB2, e.attn_norm_off[l], m_cnt, true) >>>
-        }
-        wq_b := e.wq_bind[l]
-        wk_b := e.wk_bind[l]
-        wv_b := e.wv_bind[l]
-        if m_cnt == 1 && has_kv_l && !k_eq_v_l && wq_b.kind == wk_b.kind && wk_b.kind == wv_b.kind && wq_b.buf_idx == wk_b.buf_idx && wk_b.buf_idx == wv_b.buf_idx && (wq_b.kind == WK_Q4_0_P4K4 || wq_b.kind == WK_Q4_K) && q_dim_l == e.spec.q_dim && kv_dim_l == e.spec.kv_dim {
-            e.encode_gemv_qkv(pass, u_std, &wq_b, &wk_b, &wv_b, q_dim_l, kv_dim_l, dim) >>>
-        } else {
-            e.encode_gemm(pass, u_std, &wq_b, BUF_XB, BUF_Q, q_dim_l, dim, m_cnt, dim, q_dim_l, 0) >>>
-            if has_kv_l {
-                e.encode_gemm(pass, u_std, &wk_b, BUF_XB, BUF_K, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0) >>>
-                if k_eq_v_l {
-                    e.encode_vcopy(pass, u_std, BUF_K, BUF_V, m_cnt * kv_dim_l) >>>
-                } else {
-                    e.encode_gemm(pass, u_std, &wv_b, BUF_XB, BUF_V, kv_dim_l, dim, m_cnt, dim, kv_dim_l, 0) >>>
-                }
-            }
-        }
-        if e.spec.has_qkv_bias {
-            e.encode_bias_add(pass, u_std, BUF_Q, e.bq_off[l], q_dim_l, m_cnt) >>>
-            if has_kv_l {
-                e.encode_bias_add(pass, u_std, BUF_K, e.bk_off[l], kv_dim_l, m_cnt) >>>
-                e.encode_bias_add(pass, u_std, BUF_V, e.bv_off[l], kv_dim_l, m_cnt) >>>
-            }
-        }
-        if e.spec.has_qk_norm {
-            if e.q_norm_off[l] >= 0 {
-                e.encode_head_rmsnorm(pass, u_std, BUF_Q, e.q_norm_off[l], n_heads, hd_l, m_cnt) >>>
-            }
-            if has_kv_l && e.k_norm_off[l] >= 0 {
-                e.encode_head_rmsnorm(pass, u_std, BUF_K, e.k_norm_off[l], n_kvh_l, hd_l, m_cnt) >>>
-            }
-        }
-        if e.spec.has_v_norm && has_kv_l {
-            e.encode_head_rmsnorm(pass, u_std, BUF_V, -1, n_kvh_l, hd_l, m_cnt) >>>
-        }
-        $n_kv_write := 0
-        if has_kv_l { n_kv_write = n_kvh_l }
-        e.encode_rope_qk_kv_write(pass, u_row, kv_src_l, n_kv_write, hd_l, rd_l, rcos_l, rsin_l, rtlen_l, rtheta_l, e.spec.kv_dim, m_cnt, row_pos, row_slot, row_off) >>>
-        e.encode_flash_attn(pass, u_row, kv_src_l, hd_l, kv_mul_l, q_dim_l, inv_scale_l, sw_l, m_cnt, row_pos, row_slot, row_off) >>>
-
-        wo_b := e.wo_bind[l]
-        e.encode_gemm(pass, u_std, &wo_b, BUF_XB, BUF_XB2, dim, wo_cols_l, m_cnt, q_dim_l, dim, 0) >>>
-        if e.spec.has_post_norms {
-            e.encode_rmsnorm(pass, u_std, BUF_XB2, BUF_XB, e.post_attn_norm_off[l], dim, m_cnt) >>>
-            e.encode_vadd_inplace(pass, u_std, BUF_XB, BUF_X, total_dim) >>>
-            e.encode_rmsnorm(pass, u_std, BUF_X, BUF_XB, e.ffn_norm_off[l], dim, m_cnt) >>>
-        } else {
-            e.encode_rmsnorm_add(pass, u_std, BUF_XB2, e.ffn_norm_off[l], m_cnt, true) >>>
-        }
-
-        w1_b := e.w1_bind[l]
-        w3_b := e.w3_bind[l]
-        w2_b := e.w2_bind[l]
-        if m_cnt == 1 && w1_b.kind == w3_b.kind && w1_b.buf_idx == w3_b.buf_idx && (w1_b.kind == WK_Q4_0_P4K4 || w1_b.kind == WK_Q4_K || w1_b.kind == WK_IQ3_S) {
-            e.encode_gemv_gate_up_act(pass, u_std, &w1_b, &w3_b, hidden_l, dim) >>>
-        } else {
-            e.encode_gemm(pass, u_std, &w1_b, BUF_XB, BUF_HB, hidden_l, dim, m_cnt, dim, hidden_l, 0) >>>
-            e.encode_gemm(pass, u_std, &w3_b, BUF_XB, BUF_HB2, hidden_l, dim, m_cnt, dim, hidden_l, 0) >>>
-            e.encode_ffn_act(pass, u_std, total_h) >>>
-        }
-        e.encode_gemm(pass, u_std, &w2_b, BUF_HB, BUF_XB2, dim, hidden_l, m_cnt, hidden_l, dim, 0) >>>
-        if e.spec.is_gemma4 {
-            $res_buf := BUF_XB2
-            if e.spec.has_post_norms {
-                e.encode_rmsnorm(pass, u_std, BUF_XB2, BUF_XB, e.post_ffn_norm_off[l], dim, m_cnt) >>>
-                res_buf = BUF_XB
-            }
-            d_ple := e.spec.n_embd_per_layer
-            if d_ple > 0 {
-                e.encode_vadd_inplace(pass, u_std, res_buf, BUF_X, total_dim) >>>
-                ple_ig := e.ple_inp_gate_bind[l]
-                ple_pr := e.ple_proj_bind_l[l]
-                e.encode_gemm(pass, u_std, &ple_ig, BUF_X, BUF_PLE_TMP, d_ple, dim, m_cnt, dim, d_ple, 0) >>>
-                e.encode_ple_gate_act(pass, u_std, l, m_cnt) >>>
+    }
+    if e.spec.is_gemma4 {
+        d_ple := e.spec.n_embd_per_layer
+        if d_ple > 0 {
+            use_pk := e.gpu_pack_active && m_cnt >= 8
+            ple_ig := pick_prefill_bind(e.ple_inp_gate_bind[l], e.pk_ple_ig_bind[l], use_pk)
+            ple_pr := pick_prefill_bind(e.ple_proj_bind_l[l], e.pk_ple_pr_bind[l], use_pk)
+            can_fused_ple_tail := m_cnt == 1 && dim <= 2048 && (dim % 256) == 0 && e.spec.has_post_norms && next_norm_off >= 0 && !e.layer_is_moe[l] && (e.post_ffn_norm_off[l] & 3) == 0 && (e.ple_post_norm_off[l] & 3) == 0 && (next_norm_off & 3) == 0 && ple_ig.kind == WK_IQ3_S && ple_ig.buf_idx >= 0
+            if can_fused_ple_tail {
+                e.encode_post_norm_add_ple_gate_act_iq3s(pass, u_std, &ple_ig, d_ple, dim, l * d_ple, e.post_ffn_norm_off[l], f32(1.0)) >>>
                 e.encode_gemm(pass, u_std, &ple_pr, BUF_PLE_TMP, BUF_XB2, dim, d_ple, m_cnt, d_ple, dim, 0) >>>
-                e.encode_rmsnorm(pass, u_std, BUF_XB2, BUF_XB, e.ple_post_norm_off[l], dim, m_cnt) >>>
-                if los != f32(1.0) {
-                    e.encode_vadd_scale_inplace(pass, u_std, BUF_XB, BUF_X, total_dim, los) >>>
-                } else {
-                    e.encode_vadd_inplace(pass, u_std, BUF_XB, BUF_X, total_dim) >>>
-                }
-            } else if los != f32(1.0) {
-                e.encode_vadd_scale_inplace(pass, u_std, res_buf, BUF_X, total_dim, los) >>>
+                next_attn_f16 := l + 1 < e.n_gpu_layers && e.layer_attn_uses_xb_f16(l + 1, m_cnt)
+                e.encode_post_norm_add_from_pre_norm_mode(pass, u_std, BUF_XB2, BUF_Q, e.ple_post_norm_off[l], next_norm_off, dim, m_cnt, los, next_attn_f16) >>>
             } else {
-                e.encode_vadd_inplace(pass, u_std, res_buf, BUF_X, total_dim) >>>
+                if e.spec.has_post_norms {
+                    e.encode_post_norm_add(pass, u_std, BUF_XB2, e.post_ffn_norm_off[l], dim, m_cnt, f32(1.0)) >>>
+                } else {
+                    e.encode_vadd_inplace(pass, u_std, BUF_XB2, BUF_X, total_dim) >>>
+                }
+                if m_cnt == 1 && ple_ig.kind == WK_IQ3_S && ple_ig.buf_idx >= 0 {
+                    e.encode_gemv_ple_gate_act_iq3s(pass, u_std, &ple_ig, d_ple, dim, l * d_ple) >>>
+                    e.encode_gemm(pass, u_std, &ple_pr, BUF_PLE_TMP, BUF_XB2, dim, d_ple, m_cnt, d_ple, dim, 0) >>>
+                } else if m_cnt >= 8 && ple_ig.kind == WK_IQ3_P4K4 && ple_ig.buf_idx >= 0 {
+                    ple_f16 := ple_pr.kind == WK_IQ3_P4K4 && ple_pr.buf_idx >= 0
+                    e.encode_gemm_mm32_ple_iq3_p4k4(pass, u_std, &ple_ig, d_ple, dim, l, m_cnt, ple_f16) >>>
+                    if ple_f16 {
+                        e.encode_gemm_hx(pass, u_std, &ple_pr, BUF_PLE_TMP, BUF_XB2, dim, d_ple, m_cnt, d_ple, dim, 0, 0) >>>
+                    } else {
+                        e.encode_gemm(pass, u_std, &ple_pr, BUF_PLE_TMP, BUF_XB2, dim, d_ple, m_cnt, d_ple, dim, 0) >>>
+                    }
+                } else {
+                    e.encode_gemm(pass, u_std, &ple_ig, BUF_X, BUF_PLE_TMP, d_ple, dim, m_cnt, dim, d_ple, 0) >>>
+                    e.encode_ple_gate_act(pass, u_std, l, m_cnt) >>>
+                    e.encode_gemm(pass, u_std, &ple_pr, BUF_PLE_TMP, BUF_XB2, dim, d_ple, m_cnt, d_ple, dim, 0) >>>
+                }
+                if next_norm_off >= 0 {
+                    next_attn_f16 := l + 1 < e.n_gpu_layers && e.layer_attn_uses_xb_f16(l + 1, m_cnt)
+                    e.encode_post_norm_add_pre_norm_mode(pass, u_std, BUF_XB2, e.ple_post_norm_off[l], next_norm_off, dim, m_cnt, los, next_attn_f16) >>>
+                } else {
+                    e.encode_post_norm_add(pass, u_std, BUF_XB2, e.ple_post_norm_off[l], dim, m_cnt, los) >>>
+                }
             }
         } else if e.spec.has_post_norms {
-            e.encode_rmsnorm(pass, u_std, BUF_XB2, BUF_XB, e.post_ffn_norm_off[l], dim, m_cnt) >>>
-            e.encode_vadd_inplace(pass, u_std, BUF_XB, BUF_X, total_dim) >>>
-        } else if !full_offload && l + 1 == e.n_gpu_layers {
+            if next_norm_off >= 0 {
+                next_attn_f16 := l + 1 < e.n_gpu_layers && e.layer_attn_uses_xb_f16(l + 1, m_cnt)
+                e.encode_post_norm_add_pre_norm_mode(pass, u_std, BUF_XB2, e.post_ffn_norm_off[l], next_norm_off, dim, m_cnt, los, next_attn_f16) >>>
+            } else {
+                e.encode_post_norm_add(pass, u_std, BUF_XB2, e.post_ffn_norm_off[l], dim, m_cnt, los) >>>
+            }
+        } else if los != f32(1.0) {
+            e.encode_vadd_scale_inplace(pass, u_std, BUF_XB2, BUF_X, total_dim, los) >>>
+        } else {
             e.encode_vadd_inplace(pass, u_std, BUF_XB2, BUF_X, total_dim) >>>
+        }
+    } else if e.spec.has_post_norms {
+        if next_norm_off >= 0 {
+            next_attn_f16 := l + 1 < e.n_gpu_layers && e.layer_attn_uses_xb_f16(l + 1, m_cnt)
+            e.encode_post_norm_add_pre_norm_mode(pass, u_std, BUF_XB2, e.post_ffn_norm_off[l], next_norm_off, dim, m_cnt, f32(1.0), next_attn_f16) >>>
+        } else {
+            e.encode_post_norm_add(pass, u_std, BUF_XB2, e.post_ffn_norm_off[l], dim, m_cnt, f32(1.0)) >>>
+        }
+    } else if !full_offload && l + 1 == e.n_gpu_layers {
+        e.encode_vadd_inplace(pass, u_std, BUF_XB2, BUF_X, total_dim) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) encode_moe_zero(pass &gpu.ComputePass, u_std $&[]u8, dst_idx int, total int) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, total)
+    gx := clamp_groups((total + 255) / 256)
+    _ := pass.pipeline(&e.pipes[PIPE_MOE_ZERO]) >>>
+    _ := pass.write_buffer(0, &e.bufs[dst_idx]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_moe_accum(pass &gpu.ComputePass, u_std $&[]u8, dim int, dst_off int, weight f32) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, dim)
+    set_u32(u_std, 1, dst_off)
+    set_f32(u_std, 2, weight)
+    gx := clamp_groups((dim + 255) / 256)
+    _ := pass.pipeline(&e.pipes[PIPE_MOE_ACCUM]) >>>
+    _ := pass.read_buffer(0, &e.bufs[BUF_MOE_OUT]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_XB2]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_moe_accum_shared(pass &gpu.ComputePass, u_std $&[]u8, dim int,
+                                            src_off int, dst_off int, use_gate bool, sg_idx int) int {
+    zero_u(u_std, U_STD_BYTES)
+    set_u32(u_std, 0, dim)
+    set_u32(u_std, 1, src_off)
+    set_u32(u_std, 2, dst_off)
+    $ug := 0
+    if use_gate { ug = 1 }
+    set_u32(u_std, 3, ug)
+    set_u32(u_std, 4, sg_idx)
+    gx := clamp_groups((dim + 255) / 256)
+    _ := pass.pipeline(&e.pipes[PIPE_MOE_ACCUM_SHARED]) >>>
+    _ := pass.read_buffer(0, &e.bufs[BUF_MOE_OUT]) >>>
+    _ := pass.read_buffer(1, &e.bufs[BUF_MOE_LOGITS]) >>>
+    _ := pass.write_buffer(0, &e.bufs[BUF_XB2]) >>>
+    _ := pass.uniform(0, u_std) >>>
+    _ := pass.dispatch(gx, 1, 1) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_layer_range(pass &gpu.ComputePass, u_std $&[]u8, u_row $&[]u8,
+                                       l_start int, l_end int, m_cnt int,
+                                       row_pos &[]int, row_slot &[]int, row_off int) int {
+    for l in l_start:l_end {
+        e.encode_layer_attn(pass, u_std, u_row, l, m_cnt, row_pos, row_slot, row_off) >>>
+        e.encode_layer_dense_ffn(pass, u_std, l, m_cnt) >>>
+        e.encode_layer_post_ffn(pass, u_std, l, m_cnt) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) encode_layers(pass &gpu.ComputePass, u_std $&[]u8, u_row $&[]u8, m_cnt int,
+                                  row_pos &[]int, row_slot &[]int, row_off int) int {
+    << e.encode_layer_range(pass, u_std, u_row, 0, e.n_gpu_layers, m_cnt, row_pos, row_slot, row_off) >>>
+}
+
+fn (e &MetalEngine) encode_tail(pass &gpu.ComputePass, u_std $&[]u8, m_cnt int, tail_mode int, write_softcap bool) int {
+    dim := e.spec.dim
+    if tail_mode == TAIL_NONE {
+        if e.n_gpu_layers == e.spec.n_layers && !e.spec.has_post_norms && !e.spec.is_gemma4 {
+            e.encode_vadd_inplace(pass, u_std, BUF_XB2, BUF_X, m_cnt * dim) >>>
+        }
+        << 0
+    }
+    if e.spec.has_post_norms || e.spec.is_gemma4 {
+        last_fused := e.n_gpu_layers == e.spec.n_layers && e.n_gpu_layers > 0 && e.spec.has_post_norms && !e.layer_is_moe[e.n_gpu_layers - 1] && e.final_norm_off >= 0
+        if !last_fused {
+            e.encode_rmsnorm(pass, u_std, BUF_X, BUF_XB, e.final_norm_off, dim, m_cnt) >>>
+        }
+    } else {
+        e.encode_rmsnorm_add(pass, u_std, BUF_XB2, e.final_norm_off, m_cnt, true) >>>
+    }
+    if tail_mode == TAIL_FINAL_NORM_ONLY {
+        << 0
+    }
+    lm_b := e.lm_head_bind
+    vocab := e.spec.vocab_size
+    if tail_mode == TAIL_LM_HEAD_LAST {
+        last_off := (m_cnt - 1) * dim
+        if !write_softcap && lm_b.kind == WK_Q6_K && lm_b.buf_idx >= 0 {
+            e.encode_gemv_q6k_argmax(pass, u_std, &lm_b, BUF_XB, vocab, dim, last_off) >>>
+        } else {
+            e.encode_gemm(pass, u_std, &lm_b, BUF_XB, BUF_LOGITS, vocab, dim, 1, dim, vocab, last_off) >>>
+            e.encode_softcap_argmax(pass, u_std, 0, write_softcap) >>>
+        }
+    } else {
+        if !write_softcap && ((m_cnt >= 5 && m_cnt <= 8) || (m_cnt >= 2 && m_cnt <= 4 && (dim > 2048 || (dim <= 1536 && (dim & 3) == 0)))) && lm_b.kind == WK_Q6_K && lm_b.buf_idx >= 0 {
+            e.encode_gemm_q6k_argmax_tc8(pass, u_std, &lm_b, BUF_XB, vocab, dim, m_cnt) >>>
+        } else {
+            e.encode_gemm(pass, u_std, &lm_b, BUF_XB, BUF_LOGITS, vocab, dim, m_cnt, dim, vocab, 0) >>>
+            for t in 0:m_cnt {
+                e.encode_softcap_argmax(pass, u_std, t, write_softcap) >>>
+            }
+        }
+    }
+    << 0
+}
+
+fn (e &MetalEngine) run_forward_streaming(tokens &[]int, t_start int, has_toks bool,
+                                          m_cnt int, use_cpu_embed bool, use_ple bool,
+                                          row_pos &[]int, row_slot &[]int, row_off int,
+                                          tail_mode int, write_softcap bool) int {
+    $u_std := []u8{}
+    u_std.resize_zero(U_STD_BYTES)
+    $u_row := []u8{}
+    u_row.resize_zero(U_ROW_BYTES)
+
+    $prev_fences := []gpu.Fence{}
+    has_stage0 := !use_cpu_embed || use_ple || e.n_resident_layers > 0
+    if has_stage0 {
+        $enc0 := e.devices[0].command_encoder() >>>
+        $pass0 := enc0.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed && has_toks {
+            e.encode_embed_rows(&pass0, $&u_row, tokens, t_start, m_cnt) >>>
+        }
+        if use_ple && has_toks {
+            e.encode_ple_precompute(&pass0, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
+        }
+        if e.n_resident_layers > 0 {
+            e.encode_layer_range(&pass0, $&u_std, $&u_row, 0, e.n_resident_layers, m_cnt, row_pos, row_slot, row_off) >>>
+        }
+        pass0.end() >>>
+        $f0 := enc0.submit() >>>
+        prev_fences.push(f0)
+    }
+
+    if e.stream_plans.len == 0 {
+        $enc_t := e.devices[0].command_encoder() >>>
+        $pass_t := enc_t.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        e.encode_tail(&pass_t, $&u_std, m_cnt, tail_mode, write_softcap) >>>
+        pass_t.end() >>>
+        $f_t := enc_t.submit() >>>
+        if prev_fences.len > 0 {
+            prev_fences[0].wait() >>>
+            _ := prev_fences[0].close() >>>
+        }
+        f_t.wait() >>>
+        _ := f_t.close() >>>
+        << 0
+    }
+
+    unsafe {
+        stream_prefetch_wait(&e.io_helper) >>> (err) {
+            for fi in 0:prev_fences.len {
+                cleanup_fence_quiet($&prev_fences[fi])
+            }
+            >> err
+        }
+        if stream_ring_prefetched(&e.io_helper, 0) {
+            stream_set_ring_prefetched(&e.io_helper, 0, false)
+        } else {
+            stream_load_layer_into_slot_mt(&e.io_helper, e.stream_fd, &e.stream_plans[0], e.ring_ptrs[0]) >>> (err) {
+                for fi in 0:prev_fences.len {
+                    cleanup_fence_quiet($&prev_fences[fi])
+                }
+                >> err
+            }
+        }
+    }
+
+    for si in 0:e.stream_plans.len {
+        l := e.n_resident_layers + si
+        slot := si & 1
+        is_last := (si + 1 == e.stream_plans.len)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        e.encode_layer_range(&pass, $&u_std, $&u_row, l, l + 1, m_cnt, row_pos, row_slot, row_off) >>>
+        if is_last {
+            e.encode_tail(&pass, $&u_std, m_cnt, tail_mode, write_softcap) >>>
+        }
+        pass.end() >>>
+        $f_cur := enc.submit() >>>
+        if !is_last {
+            next_slot := slot ^ 1
+            $skip_load := false
+            if si == 0 {
+                unsafe {
+                    if stream_ring_prefetched(&e.io_helper, 1) {
+                        stream_set_ring_prefetched(&e.io_helper, 1, false)
+                        skip_load = true
+                    }
+                }
+            }
+            if !skip_load {
+                if si > 0 && prev_fences.len > 0 {
+                    // Layer l-1 read ring[next_slot]; wait for it before overwriting ring[next_slot].
+                    prev_fences[0].wait() >>>
+                    _ := prev_fences[0].close() >>>
+                    prev_fences = []gpu.Fence{}
+                }
+                unsafe {
+                    nsi := si + 1
+                    stream_load_layer_into_slot_mt(&e.io_helper, e.stream_fd, &e.stream_plans[nsi], e.ring_ptrs[next_slot]) >>> (err) {
+                        for fi in 0:prev_fences.len {
+                            cleanup_fence_quiet($&prev_fences[fi])
+                        }
+                        cleanup_fence_quiet($&f_cur)
+                        >> err
+                    }
+                }
+            }
+            if prev_fences.len > 0 {
+                prev_fences[0].wait() >>>
+                _ := prev_fences[0].close() >>>
+                prev_fences = []gpu.Fence{}
+            }
+        } else {
+            // Drain previous layer (which read ring[slot ^ 1]) first so we can prefetch into ring[slot ^ 1]
+            // while f_cur (last layer + lm_head) runs on the GPU, then drain f_cur and prefetch into ring[slot].
+            if prev_fences.len > 0 {
+                prev_fences[0].wait() >>>
+                _ := prev_fences[0].close() >>>
+                prev_fences = []gpu.Fence{}
+            }
+            unsafe {
+                if e.stream_plans.len >= 2 {
+                    other_slot := slot ^ 1
+                    _ := stream_prefetch_layer_async(&e.io_helper, e.stream_fd, &e.stream_plans[other_slot], e.ring_ptrs[other_slot], other_slot)
+                }
+            }
+            f_cur.wait() >>>
+            _ := f_cur.close() >>>
+            unsafe {
+                if slot == 0 {
+                    _ := stream_prefetch_layer_async(&e.io_helper, e.stream_fd, &e.stream_plans[0], e.ring_ptrs[0], 0)
+                } else if e.stream_plans.len >= 2 {
+                    _ := stream_prefetch_layer_async(&e.io_helper, e.stream_fd, &e.stream_plans[1], e.ring_ptrs[1], 1)
+                }
+            }
+            <-
+        }
+        prev_fences.push(f_cur)
+    }
+    for fi in 0:prev_fences.len {
+        prev_fences[fi].wait() >>>
+        _ := prev_fences[fi].close() >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) moe_cache_slot_for(key int) int {
+    if !e.moe_cache_active || ffi.is_null(e.moe_cache_state) { << -1 }
+    unsafe {
+        st := e.moe_cache_state
+        n_total := int(ffi.read_i64(st, 32))
+        if key < 0 || key >= n_total { << -1 }
+        slots := int(ffi.read_i64(st, 24))
+        base_exp := 64 + slots * 16
+        << int(ffi.read_i64(st, base_exp + key * 8))
+    }
+}
+
+fn (e &MetalEngine) moe_cache_touch_hit(slot int) {
+    unsafe {
+        st := e.moe_cache_state
+        tick := int(ffi.read_i64(st, 0)) + 1
+        ffi.write_i64(st, 0, tick)
+        hits := int(ffi.read_i64(st, 8)) + 1
+        ffi.write_i64(st, 8, hits)
+        slots := int(ffi.read_i64(st, 24))
+        ffi.write_i64(st, 64 + slots * 8 + slot * 8, tick)
+    }
+}
+
+fn (e &MetalEngine) moe_cache_load_miss(key int) int {
+    $victim := 0
+    unsafe {
+        st := e.moe_cache_state
+        slots := int(ffi.read_i64(st, 24))
+        $best_tick := 0
+        for s in 0:slots {
+            sk := int(ffi.read_i64(st, 64 + s * 8))
+            if sk < 0 {
+                victim = s
+                <-
+            }
+            tk := int(ffi.read_i64(st, 64 + slots * 8 + s * 8))
+            if s == 0 || tk < best_tick {
+                best_tick = tk
+                victim = s
+            }
+        }
+        old_key := int(ffi.read_i64(st, 64 + victim * 8))
+        base_exp := 64 + slots * 16
+        if old_key >= 0 {
+            ffi.write_i64(st, base_exp + old_key * 8, -1)
+        }
+        stream_prefetch_wait(&e.io_helper) >>>
+        stream_load_layer_into_slot_mt(&e.io_helper, e.stream_fd, &e.moe_expert_plans[key], e.moe_cache_ptrs[victim]) >>>
+        tick := int(ffi.read_i64(st, 0)) + 1
+        ffi.write_i64(st, 0, tick)
+        misses := int(ffi.read_i64(st, 16)) + 1
+        ffi.write_i64(st, 16, misses)
+        ffi.write_i64(st, 64 + victim * 8, key)
+        ffi.write_i64(st, 64 + slots * 8 + victim * 8, tick)
+        ffi.write_i64(st, base_exp + key * 8, victim)
+    }
+    << victim
+}
+
+fn (e &MetalEngine) encode_moe_expert_ffn(pass &gpu.ComputePass, u_std $&[]u8,
+                                          w1 &MatrixBinding, w2 &MatrixBinding, w3 &MatrixBinding,
+                                          t int, dim int, exp_h int, weight f32) int {
+    x_off := t * dim
+    if t == 0 && w1.kind == w3.kind && w1.buf_idx == w3.buf_idx && (w1.kind == WK_Q4_0_P4K4 || w1.kind == WK_Q4_K || w1.kind == WK_IQ3_S) {
+        e.encode_gemv_gate_up_act(pass, u_std, w1, w3, exp_h, dim) >>>
+    } else {
+        e.encode_gemm(pass, u_std, w1, BUF_XB, BUF_HB, exp_h, dim, 1, dim, exp_h, x_off) >>>
+        e.encode_gemm(pass, u_std, w3, BUF_XB, BUF_HB2, exp_h, dim, 1, dim, exp_h, x_off) >>>
+        e.encode_ffn_act(pass, u_std, exp_h) >>>
+    }
+    e.encode_gemm(pass, u_std, w2, BUF_HB, BUF_MOE_OUT, dim, exp_h, 1, exp_h, dim, 0) >>>
+    e.encode_moe_accum(pass, u_std, dim, x_off, weight) >>>
+    << 0
+}
+
+fn (e &MetalEngine) encode_moe_shared_and_post(pass &gpu.ComputePass, u_std $&[]u8, l int, m_cnt int, is_last bool, tail_mode int, write_softcap bool) int {
+    dim := e.spec.dim
+    if e.moe_has_shared[l] {
+        $sh_h := e.spec.shared_expert_hidden_dim
+        if sh_h <= 0 { sh_h = e.spec.hidden_dim }
+        sh_w1 := e.moe_sh_w1_bind[l]
+        sh_w2 := e.moe_sh_w2_bind[l]
+        sh_w3 := e.moe_sh_w3_bind[l]
+        sh_can_ffn_kq := m_cnt >= 8 && sh_w1.kind == sh_w3.kind && sh_w1.buf_idx == sh_w3.buf_idx && (sh_w1.kind == WK_IQ3_S || sh_w1.kind == WK_Q4_K || sh_w1.kind == WK_IQ3_P4K4)
+        sh_can_hb_f16 := sh_can_ffn_kq && (sh_w2.kind == WK_IQ3_P4K4 || sh_w2.kind == WK_IQ3_S || sh_w2.kind == WK_Q4_K)
+        if m_cnt == 1 && sh_w1.kind == sh_w3.kind && sh_w1.buf_idx == sh_w3.buf_idx && (sh_w1.kind == WK_Q4_0_P4K4 || sh_w1.kind == WK_Q4_K || sh_w1.kind == WK_IQ3_S) {
+            e.encode_gemv_gate_up_act(pass, u_std, &sh_w1, &sh_w3, sh_h, dim) >>>
+        } else if sh_can_ffn_kq {
+            e.encode_gemm_mm_ffn_kq(pass, u_std, &sh_w1, &sh_w3, sh_h, dim, m_cnt, false, sh_can_hb_f16) >>>
+        } else if m_cnt >= 3 && m_cnt < 8 && sh_w1.kind == WK_Q4_K && sh_w3.kind == WK_Q4_K && sh_w1.buf_idx >= 0 && sh_w1.buf_idx == sh_w3.buf_idx && ((sh_w1.off | sh_w3.off) & 3) == 0 && (dim & 3) == 0 {
+            e.encode_gemm_gate_up_act_q4_k_tc8(pass, u_std, &sh_w1, &sh_w3, sh_h, dim, m_cnt) >>>
+        } else if m_cnt >= 2 && m_cnt < 8 && sh_w1.kind == WK_IQ3_S && sh_w3.kind == WK_IQ3_S && sh_w1.buf_idx >= 0 && sh_w1.buf_idx == sh_w3.buf_idx && (dim & 3) == 0 {
+            e.encode_gemm_gate_up_act_iq3_s_tc8(pass, u_std, &sh_w1, &sh_w3, sh_h, dim, m_cnt) >>>
+        } else if m_cnt >= 8 || (m_cnt >= 5 && (sh_w3.kind == WK_Q4_K || sh_w3.kind == WK_Q6_K || sh_w3.kind == WK_IQ3_S)) {
+            $act_mode := 1
+            if e.spec.use_geglu { act_mode = 2 }
+            e.encode_gemm(pass, u_std, &sh_w1, BUF_XB, BUF_HB, sh_h, dim, m_cnt, dim, sh_h, 0) >>>
+            e.encode_gemm_ex(pass, u_std, &sh_w3, BUF_XB, BUF_HB, sh_h, dim, m_cnt, dim, sh_h, 0, act_mode) >>>
+        } else {
+            e.encode_gemm(pass, u_std, &sh_w1, BUF_XB, BUF_HB, sh_h, dim, m_cnt, dim, sh_h, 0) >>>
+            e.encode_gemm(pass, u_std, &sh_w3, BUF_XB, BUF_HB2, sh_h, dim, m_cnt, dim, sh_h, 0) >>>
+            e.encode_ffn_act(pass, u_std, m_cnt * sh_h) >>>
+        }
+        if sh_can_hb_f16 {
+            e.encode_gemm_hx(pass, u_std, &sh_w2, BUF_HB, BUF_MOE_OUT, dim, sh_h, m_cnt, sh_h, dim, 0, 0) >>>
+        } else {
+            e.encode_gemm(pass, u_std, &sh_w2, BUF_HB, BUF_MOE_OUT, dim, sh_h, m_cnt, sh_h, dim, 0) >>>
+        }
+        if e.moe_has_sh_gate[l] {
+            shg := e.moe_sh_gate_bind[l]
+            e.encode_gemm(pass, u_std, &shg, BUF_XB, BUF_MOE_LOGITS, 1, dim, m_cnt, dim, 1, 0) >>>
+            for t in 0:m_cnt {
+                e.encode_moe_accum_shared(pass, u_std, dim, t * dim, t * dim, true, t) >>>
+            }
+        } else {
+            e.encode_vadd_inplace(pass, u_std, BUF_MOE_OUT, BUF_XB2, m_cnt * dim) >>>
+        }
+    }
+    e.encode_layer_post_ffn(pass, u_std, l, m_cnt) >>>
+    if is_last {
+        e.encode_tail(pass, u_std, m_cnt, tail_mode, write_softcap) >>>
+    }
+    << 0
+}
+
+fn (e &MetalEngine) run_forward_moe(tokens &[]int, t_start int, has_toks bool,
+                                    m_cnt int, use_cpu_embed bool, use_ple bool,
+                                    row_pos &[]int, row_slot &[]int, row_off int,
+                                    tail_mode int, write_softcap bool) int {
+    $u_std := []u8{}
+    u_std.resize_zero(U_STD_BYTES)
+    $u_row := []u8{}
+    u_row.resize_zero(U_ROW_BYTES)
+
+    dim := e.spec.dim
+    total_dim := m_cnt * dim
+    n_exp := e.spec.expert_count
+    k_used := e.spec.expert_used_count
+    $exp_h := e.spec.expert_hidden_dim
+    if exp_h <= 0 { exp_h = e.spec.hidden_dim }
+    use_sigmoid := e.spec.expert_gating_func == 2
+
+    if e.n_gpu_layers == 0 {
+        $enc_t := e.devices[0].command_encoder() >>>
+        $pass_t := enc_t.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed && has_toks {
+            e.encode_embed_rows(&pass_t, $&u_row, tokens, t_start, m_cnt) >>>
+        }
+        if use_ple && has_toks {
+            e.encode_ple_precompute(&pass_t, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
+        }
+        e.encode_tail(&pass_t, $&u_std, m_cnt, tail_mode, write_softcap) >>>
+        pass_t.end() >>>
+        $f_t := enc_t.submit() >>>
+        f_t.wait() >>>
+        _ := f_t.close() >>>
+        << 0
+    }
+
+    $row_logits := []f32{}
+    row_logits.resize_zero(n_exp)
+    $top_idx := []int{}
+    $top_w := []f32{}
+    for _ in 0:k_used {
+        top_idx.push(0)
+        top_w.push(f32(0))
+    }
+
+    for l in 0:e.n_gpu_layers {
+        is_last := (l + 1 == e.n_gpu_layers)
+        if e.streaming && l >= e.n_resident_layers {
+            si := l - e.n_resident_layers
+            if si < e.stream_plans.len {
+                slot := si & 1
+                unsafe {
+                    stream_load_layer_into_slot_mt(&e.io_helper, e.stream_fd, &e.stream_plans[si], e.ring_ptrs[slot]) >>>
+                }
+            }
+        }
+        if !e.layer_is_moe[l] {
+            $enc := e.devices[0].command_encoder() >>>
+            $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+            if l == 0 {
+                if !use_cpu_embed && has_toks {
+                    e.encode_embed_rows(&pass, $&u_row, tokens, t_start, m_cnt) >>>
+                }
+                if use_ple && has_toks {
+                    e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
+                }
+            }
+            e.encode_layer_attn(&pass, $&u_std, $&u_row, l, m_cnt, row_pos, row_slot, row_off) >>>
+            e.encode_layer_dense_ffn(&pass, $&u_std, l, m_cnt) >>>
+            e.encode_layer_post_ffn(&pass, $&u_std, l, m_cnt) >>>
+            if is_last {
+                e.encode_tail(&pass, $&u_std, m_cnt, tail_mode, write_softcap) >>>
+            }
+            pass.end() >>>
+            $f := enc.submit() >>>
+            f.wait() >>>
+            _ := f.close() >>>
+            ->
+        }
+
+        // Phase 1: embed (l==0) + attention + zero accumulator + router gate GEMM
+        $enc1 := e.devices[0].command_encoder() >>>
+        $pass1 := enc1.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if l == 0 {
+            if !use_cpu_embed && has_toks {
+                e.encode_embed_rows(&pass1, $&u_row, tokens, t_start, m_cnt) >>>
+            }
+            if use_ple && has_toks {
+                e.encode_ple_precompute(&pass1, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
+            }
+        }
+        e.encode_layer_attn(&pass1, $&u_std, $&u_row, l, m_cnt, row_pos, row_slot, row_off) >>>
+        e.encode_moe_zero(&pass1, $&u_std, BUF_XB2, total_dim) >>>
+        gate_b := e.moe_gate_bind[l]
+        e.encode_gemm(&pass1, $&u_std, &gate_b, BUF_XB, BUF_MOE_LOGITS, n_exp, dim, m_cnt, dim, n_exp, 0) >>>
+        pass1.end() >>>
+        $f1 := enc1.submit() >>>
+        f1.wait() >>>
+        _ := f1.close() >>>
+
+        // Phase 2: exact CPU top-k expert selection via tensor.moe_router_f32
+        $op_t := []int{}
+        $op_exp := []int{}
+        $op_w := []f32{}
+        exp_bias := &e.moe_exp_probs_bias[l]
+        for t in 0:m_cnt {
+            unsafe {
+                ffi.memcpy(ffi.f32_mut_ptr($&row_logits), ffi.offset(e.moe_logits_ptr, t * n_exp * 4), n_exp * 4)
+            }
+            picked := tensor.moe_router_f32(&row_logits, n_exp, k_used, use_sigmoid, e.spec.expert_weights_norm, e.spec.expert_weights_scale, exp_bias, $&top_idx, $&top_w)
+            for ei in 0:picked {
+                op_t.push(t)
+                op_exp.push(top_idx[ei])
+                op_w.push(top_w[ei])
+            }
+        }
+        total_ops := op_t.len
+
+        // Phase 3: routed experts FFN (+ LRU cache if active) + shared expert + post-FFN + tail
+        if !e.moe_cache_active {
+            $enc2 := e.devices[0].command_encoder() >>>
+            $pass2 := enc2.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+            for oi in 0:total_ops {
+                t := op_t[oi]
+                ei_idx := op_exp[oi]
+                w1_b := e.moe_w1_bind[l][ei_idx]
+                w2_b := e.moe_w2_bind[l][ei_idx]
+                w3_b := e.moe_w3_bind[l][ei_idx]
+                e.encode_moe_expert_ffn(&pass2, $&u_std, &w1_b, &w2_b, &w3_b, t, dim, exp_h, op_w[oi]) >>>
+            }
+            e.encode_moe_shared_and_post(&pass2, $&u_std, l, m_cnt, is_last, tail_mode, write_softcap) >>>
+            pass2.end() >>>
+            $f2 := enc2.submit() >>>
+            f2.wait() >>>
+            _ := f2.close() >>>
+        } else if total_ops == 0 {
+            $enc2 := e.devices[0].command_encoder() >>>
+            $pass2 := enc2.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+            e.encode_moe_shared_and_post(&pass2, $&u_std, l, m_cnt, is_last, tail_mode, write_softcap) >>>
+            pass2.end() >>>
+            $f2 := enc2.submit() >>>
+            f2.wait() >>>
+            _ := f2.close() >>>
+        } else {
+            $oi := 0
+            while oi < total_ops {
+                $just_loaded_idx := -1
+                $just_loaded_slot := -1
+                first_exp := op_exp[oi]
+                first_key := l * n_exp + first_exp
+                first_is_disk := first_key >= 0 && first_key < e.moe_expert_plans.len && e.moe_expert_plans[first_key].spans.len > 0
+                if first_is_disk && e.moe_cache_slot_for(first_key) < 0 {
+                    just_loaded_slot = e.moe_cache_load_miss(first_key) >>>
+                    just_loaded_idx = oi
+                }
+                $enc2 := e.devices[0].command_encoder() >>>
+                $pass2 := enc2.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+                while oi < total_ops {
+                    t := op_t[oi]
+                    ei_idx := op_exp[oi]
+                    key := l * n_exp + ei_idx
+                    is_disk := key >= 0 && key < e.moe_expert_plans.len && e.moe_expert_plans[key].spans.len > 0
+                    $w1_b := e.moe_w1_bind[l][ei_idx]
+                    $w2_b := e.moe_w2_bind[l][ei_idx]
+                    $w3_b := e.moe_w3_bind[l][ei_idx]
+                    if is_disk {
+                        $slot := -1
+                        if oi == just_loaded_idx {
+                            slot = just_loaded_slot
+                        } else {
+                            slot = e.moe_cache_slot_for(key)
+                            if slot < 0 { <- }
+                            e.moe_cache_touch_hit(slot)
+                        }
+                        cbuf := e.moe_cache_buf_idx[slot]
+                        w1_b = MatrixBinding{kind: w1_b.kind, buf_idx: cbuf, off: w1_b.off}
+                        w2_b = MatrixBinding{kind: w2_b.kind, buf_idx: cbuf, off: w2_b.off}
+                        w3_b = MatrixBinding{kind: w3_b.kind, buf_idx: cbuf, off: w3_b.off}
+                    }
+                    e.encode_moe_expert_ffn(&pass2, $&u_std, &w1_b, &w2_b, &w3_b, t, dim, exp_h, op_w[oi]) >>>
+                    oi += 1
+                }
+                if oi == total_ops {
+                    e.encode_moe_shared_and_post(&pass2, $&u_std, l, m_cnt, is_last, tail_mode, write_softcap) >>>
+                }
+                pass2.end() >>>
+                $f2 := enc2.submit() >>>
+                f2.wait() >>>
+                _ := f2.close() >>>
+            }
         }
     }
     << 0
@@ -1324,37 +3218,96 @@ pub fn (e &MetalEngine) forward_token(slot int, token int, pos int,
     if use_cpu_embed {
         unsafe { ffi.memcpy(e.x_ptr, cpu_x_ptr, e.spec.dim * 4) }
     }
+    toks := [token]
+    rpos := [pos]
+    rslot := [slot]
+    if e.spec.is_moe {
+        e.run_forward_moe(&toks, 0, true, 1, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, TAIL_LM_HEAD_LAST, copy_logits) >>>
+    } else if e.streaming {
+        e.run_forward_streaming(&toks, 0, true, 1, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, TAIL_LM_HEAD_LAST, copy_logits) >>>
+    } else {
+        $u_std := []u8{}
+        u_std.resize_zero(U_STD_BYTES)
+        $u_row := []u8{}
+        u_row.resize_zero(U_ROW_BYTES)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed {
+            e.encode_embed_rows(&pass, $&u_row, &toks, 0, 1) >>>
+        }
+        if e.spec.n_embd_per_layer > 0 {
+            e.encode_ple_precompute(&pass, $&u_std, $&u_row, &toks, 0, 1) >>>
+        }
+        e.encode_layers(&pass, $&u_std, $&u_row, 1, &rpos, &rslot, 0) >>>
+        e.encode_tail(&pass, $&u_std, 1, TAIL_LM_HEAD_LAST, copy_logits) >>>
+        pass.end() >>>
+        f := enc.submit() >>>
+        f.wait() >>>
+    }
+    if copy_logits && !ffi.is_null(out_logits_ptr) {
+        unsafe { ffi.memcpy(out_logits_ptr, e.logits_ptr, e.spec.vocab_size * 4) }
+    }
+    unsafe { << int(ffi.read_u32(e.argmax_ptr, 0)) }
+}
+
+pub fn (e &MetalEngine) last_argmax_logit_bits() int {
+    if !e.active || ffi.is_null(e.argmax_ptr) { << 0 }
+    unsafe { << int(ffi.read_u32(e.argmax_ptr, 4)) }
+}
+
+pub struct AsyncPrefill {
+    fences []gpu.Fence
+}
+
+pub fn empty_async_prefill() AsyncPrefill {
+    << AsyncPrefill{fences: []gpu.Fence{}}
+}
+
+pub fn (a $&AsyncPrefill) wait() int {
+    for i in 0:a.fences.len {
+        a.fences[i].wait() >>>
+        _ := a.fences[i].close() >>> (_) { -> }
+    }
+    a.fences = []gpu.Fence{}
+    << 0
+}
+
+pub fn (a $&AsyncPrefill) close_quiet() {
+    for i in 0:a.fences.len {
+        cleanup_fence_quiet($&a.fences[i])
+    }
+    a.fences = []gpu.Fence{}
+}
+
+pub fn (e &MetalEngine) can_async_prefill_no_logits() bool {
+    << e.active && e.devices.len > 0 && !e.spec.is_moe && !e.streaming && e.has_embed && e.n_gpu_layers == e.spec.n_layers && (e.kq_nocopy_warm || e.gpu_pack_active)
+}
+
+pub fn (e &MetalEngine) submit_prefill_no_logits(slot int, tokens &[]int, t_start int, m_cnt int, start_pos int) AsyncPrefill {
+    if !e.can_async_prefill_no_logits() { >> errors.new("gpu_metal: async prefill unavailable") }
+    if m_cnt <= 0 || m_cnt > 256 { >> errors.new("gpu_metal: invalid prefill chunk size") }
+    $rpos := []int{}
+    $rslot := []int{}
+    for t in 0:m_cnt {
+        rpos.push(start_pos + t)
+        rslot.push(slot)
+    }
     $u_std := []u8{}
     u_std.resize_zero(U_STD_BYTES)
     $u_row := []u8{}
     u_row.resize_zero(U_ROW_BYTES)
     $enc := e.devices[0].command_encoder() >>>
     $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
-    toks := [token]
-    if !use_cpu_embed {
-        e.encode_embed_rows(&pass, $&u_row, &toks, 0, 1) >>>
-    }
+    e.encode_embed_rows(&pass, $&u_row, tokens, t_start, m_cnt) >>>
     if e.spec.n_embd_per_layer > 0 {
-        e.encode_ple_precompute(&pass, $&u_std, $&u_row, &toks, 0, 1) >>>
+        e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
     }
-    rpos := [pos]
-    rslot := [slot]
-    e.encode_layers(&pass, $&u_std, $&u_row, 1, &rpos, &rslot, 0) >>>
-    if e.spec.has_post_norms || e.spec.is_gemma4 {
-        e.encode_rmsnorm(&pass, $&u_std, BUF_X, BUF_XB, e.final_norm_off, e.spec.dim, 1) >>>
-    } else {
-        e.encode_rmsnorm_add(&pass, $&u_std, BUF_XB2, e.final_norm_off, 1, true) >>>
-    }
-    lm_b := e.lm_head_bind
-    e.encode_gemm(&pass, $&u_std, &lm_b, BUF_XB, BUF_LOGITS, e.spec.vocab_size, e.spec.dim, 1, e.spec.dim, e.spec.vocab_size, 0) >>>
-    e.encode_softcap_argmax(&pass, $&u_std, 0) >>>
+    e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, &rpos, &rslot, 0) >>>
     pass.end() >>>
-    f := enc.submit() >>>
-    f.wait() >>>
-    if copy_logits && !ffi.is_null(out_logits_ptr) {
-        unsafe { ffi.memcpy(out_logits_ptr, e.logits_ptr, e.spec.vocab_size * 4) }
-    }
-    unsafe { << int(ffi.read_u32(e.argmax_ptr, 0)) }
+    $f := enc.submit() >>>
+    $fs := []gpu.Fence{}
+    fs.push(f)
+    << AsyncPrefill{fences: fs}
 }
 
 pub fn (e &MetalEngine) forward_prefill_chunk(slot int, tokens &[]int, t_start int, m_cnt int,
@@ -1362,22 +3315,10 @@ pub fn (e &MetalEngine) forward_prefill_chunk(slot int, tokens &[]int, t_start i
                                               use_cpu_embed bool, cpu_x_ptr c_ptr,
                                               out_logits_ptr c_ptr, copy_logits bool) int {
     if !e.active || e.devices.len == 0 { >> errors.new("gpu_metal: engine inactive") }
-    if m_cnt <= 0 || m_cnt > 64 { >> errors.new("gpu_metal: invalid prefill chunk size") }
+    if m_cnt <= 0 || m_cnt > 256 { >> errors.new("gpu_metal: invalid prefill chunk size") }
     dim := e.spec.dim
     if use_cpu_embed {
         unsafe { ffi.memcpy(e.x_ptr, cpu_x_ptr, m_cnt * dim * 4) }
-    }
-    $u_std := []u8{}
-    u_std.resize_zero(U_STD_BYTES)
-    $u_row := []u8{}
-    u_row.resize_zero(U_ROW_BYTES)
-    $enc := e.devices[0].command_encoder() >>>
-    $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
-    if !use_cpu_embed {
-        e.encode_embed_rows(&pass, $&u_row, tokens, t_start, m_cnt) >>>
-    }
-    if e.spec.n_embd_per_layer > 0 {
-        e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
     }
     $rpos := []int{}
     $rslot := []int{}
@@ -1385,22 +3326,34 @@ pub fn (e &MetalEngine) forward_prefill_chunk(slot int, tokens &[]int, t_start i
         rpos.push(start_pos + t)
         rslot.push(slot)
     }
-    e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, &rpos, &rslot, 0) >>>
-    $best_tok := 0
-    if compute_last_logits {
-        if e.spec.has_post_norms || e.spec.is_gemma4 {
-            e.encode_rmsnorm(&pass, $&u_std, BUF_X, BUF_XB, e.final_norm_off, dim, m_cnt) >>>
-        } else {
-            e.encode_rmsnorm_add(&pass, $&u_std, BUF_XB2, e.final_norm_off, m_cnt, true) >>>
+    $tail := TAIL_NONE
+    if compute_last_logits { tail = TAIL_LM_HEAD_LAST }
+    if e.spec.is_moe {
+        e.run_forward_moe(tokens, t_start, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, tail, copy_logits) >>>
+    } else if e.streaming {
+        e.run_forward_streaming(tokens, t_start, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, tail, copy_logits) >>>
+    } else {
+        $u_std := []u8{}
+        u_std.resize_zero(U_STD_BYTES)
+        $u_row := []u8{}
+        u_row.resize_zero(U_ROW_BYTES)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed {
+            e.encode_embed_rows(&pass, $&u_row, tokens, t_start, m_cnt) >>>
         }
-        lm_b := e.lm_head_bind
-        last_off := (m_cnt - 1) * dim
-        e.encode_gemm(&pass, $&u_std, &lm_b, BUF_XB, BUF_LOGITS, e.spec.vocab_size, dim, 1, dim, e.spec.vocab_size, last_off) >>>
-        e.encode_softcap_argmax(&pass, $&u_std, 0) >>>
+        if e.spec.n_embd_per_layer > 0 {
+            e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, t_start, m_cnt) >>>
+        }
+        e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, &rpos, &rslot, 0) >>>
+        if compute_last_logits {
+            e.encode_tail(&pass, $&u_std, m_cnt, TAIL_LM_HEAD_LAST, copy_logits) >>>
+        }
+        pass.end() >>>
+        f := enc.submit() >>>
+        f.wait() >>>
     }
-    pass.end() >>>
-    f := enc.submit() >>>
-    f.wait() >>>
+    $best_tok := 0
     if compute_last_logits {
         if copy_logits && !ffi.is_null(out_logits_ptr) {
             unsafe { ffi.memcpy(out_logits_ptr, e.logits_ptr, e.spec.vocab_size * 4) }
@@ -1414,7 +3367,7 @@ pub fn (e &MetalEngine) forward_rows_hidden(row_pos &[]int, row_slot &[]int, row
                                             m_cnt int, cpu_x_ptr c_ptr, cpu_ple_ptr c_ptr,
                                             out_ptr c_ptr, apply_final_norm bool) int {
     if !e.active || e.devices.len == 0 { >> errors.new("gpu_metal: engine inactive") }
-    if m_cnt <= 0 || m_cnt > 64 { >> errors.new("gpu_metal: invalid rows batch count") }
+    if m_cnt <= 0 || m_cnt > 256 { >> errors.new("gpu_metal: invalid rows batch count") }
     dim := e.spec.dim
     unsafe {
         ffi.memcpy(e.x_ptr, cpu_x_ptr, m_cnt * dim * 4)
@@ -1422,27 +3375,31 @@ pub fn (e &MetalEngine) forward_rows_hidden(row_pos &[]int, row_slot &[]int, row
             ffi.memcpy(e.ple_ptr, cpu_ple_ptr, m_cnt * e.spec.n_layers * e.spec.n_embd_per_layer * 4)
         }
     }
-    $u_std := []u8{}
-    u_std.resize_zero(U_STD_BYTES)
-    $u_row := []u8{}
-    u_row.resize_zero(U_ROW_BYTES)
-    $enc := e.devices[0].command_encoder() >>>
-    $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
-    e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, row_pos, row_slot, row_off) >>>
     full_offload := e.n_gpu_layers == e.spec.n_layers
-    if apply_final_norm {
-        if !full_offload { >> errors.new("gpu_metal: final norm requires full layer offload") }
-        if e.spec.has_post_norms || e.spec.is_gemma4 {
-            e.encode_rmsnorm(&pass, $&u_std, BUF_X, BUF_XB, e.final_norm_off, dim, m_cnt) >>>
-        } else {
-            e.encode_rmsnorm_add(&pass, $&u_std, BUF_XB2, e.final_norm_off, m_cnt, true) >>>
-        }
-    } else if full_offload && !e.spec.has_post_norms && !e.spec.is_gemma4 {
-        e.encode_vadd_inplace(&pass, $&u_std, BUF_XB2, BUF_X, m_cnt * dim) >>>
+    if apply_final_norm && !full_offload {
+        >> errors.new("gpu_metal: final norm requires full layer offload")
     }
-    pass.end() >>>
-    f := enc.submit() >>>
-    f.wait() >>>
+    $tail := TAIL_NONE
+    if apply_final_norm { tail = TAIL_FINAL_NORM_ONLY }
+    if e.spec.is_moe {
+        empty_toks := []int{}
+        e.run_forward_moe(&empty_toks, 0, false, m_cnt, true, false, row_pos, row_slot, row_off, tail, false) >>>
+    } else if e.streaming {
+        empty_toks := []int{}
+        e.run_forward_streaming(&empty_toks, 0, false, m_cnt, true, false, row_pos, row_slot, row_off, tail, false) >>>
+    } else {
+        $u_std := []u8{}
+        u_std.resize_zero(U_STD_BYTES)
+        $u_row := []u8{}
+        u_row.resize_zero(U_ROW_BYTES)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, row_pos, row_slot, row_off) >>>
+        e.encode_tail(&pass, $&u_std, m_cnt, tail, false) >>>
+        pass.end() >>>
+        f := enc.submit() >>>
+        f.wait() >>>
+    }
     if apply_final_norm {
         unsafe { ffi.memcpy(out_ptr, e.xb_ptr, m_cnt * dim * 4) }
     } else {
@@ -1455,12 +3412,16 @@ pub fn (e &MetalEngine) kv_slots() int {
     << e.spec.kv_slots
 }
 
+pub fn (e &MetalEngine) batch_cap() int {
+    << e.spec.batch_cap
+}
+
 pub fn (e &MetalEngine) forward_decode_batch(tokens &[]int, row_pos &[]int, row_slot &[]int,
                                              m_cnt int, use_cpu_embed bool, cpu_x_ptr c_ptr,
                                              out_logits_ptr c_ptr, copy_logits bool,
                                              out_tokens $&[]int, out_lbits $&[]int) int {
     if !e.active || e.devices.len == 0 { >> errors.new("gpu_metal: engine inactive") }
-    if m_cnt <= 0 || m_cnt > 64 || m_cnt > e.spec.kv_slots {
+    if m_cnt <= 0 || m_cnt > 256 || m_cnt > e.spec.kv_slots {
         >> errors.new("gpu_metal: invalid decode batch count")
     }
     dim := e.spec.dim
@@ -1468,32 +3429,29 @@ pub fn (e &MetalEngine) forward_decode_batch(tokens &[]int, row_pos &[]int, row_
     if use_cpu_embed {
         unsafe { ffi.memcpy(e.x_ptr, cpu_x_ptr, m_cnt * dim * 4) }
     }
-    $u_std := []u8{}
-    u_std.resize_zero(U_STD_BYTES)
-    $u_row := []u8{}
-    u_row.resize_zero(U_ROW_BYTES)
-    $enc := e.devices[0].command_encoder() >>>
-    $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
-    if !use_cpu_embed {
-        e.encode_embed_rows(&pass, $&u_row, tokens, 0, m_cnt) >>>
-    }
-    if e.spec.n_embd_per_layer > 0 {
-        e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, 0, m_cnt) >>>
-    }
-    e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, row_pos, row_slot, 0) >>>
-    if e.spec.has_post_norms || e.spec.is_gemma4 {
-        e.encode_rmsnorm(&pass, $&u_std, BUF_X, BUF_XB, e.final_norm_off, dim, m_cnt) >>>
+    if e.spec.is_moe {
+        e.run_forward_moe(tokens, 0, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, row_pos, row_slot, 0, TAIL_LM_HEAD_ALL, copy_logits) >>>
+    } else if e.streaming {
+        e.run_forward_streaming(tokens, 0, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, row_pos, row_slot, 0, TAIL_LM_HEAD_ALL, copy_logits) >>>
     } else {
-        e.encode_rmsnorm_add(&pass, $&u_std, BUF_XB2, e.final_norm_off, m_cnt, true) >>>
+        $u_std := []u8{}
+        u_std.resize_zero(U_STD_BYTES)
+        $u_row := []u8{}
+        u_row.resize_zero(U_ROW_BYTES)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed {
+            e.encode_embed_rows(&pass, $&u_row, tokens, 0, m_cnt) >>>
+        }
+        if e.spec.n_embd_per_layer > 0 {
+            e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, 0, m_cnt) >>>
+        }
+        e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, row_pos, row_slot, 0) >>>
+        e.encode_tail(&pass, $&u_std, m_cnt, TAIL_LM_HEAD_ALL, copy_logits) >>>
+        pass.end() >>>
+        f := enc.submit() >>>
+        f.wait() >>>
     }
-    lm_b := e.lm_head_bind
-    e.encode_gemm(&pass, $&u_std, &lm_b, BUF_XB, BUF_LOGITS, vocab, dim, m_cnt, dim, vocab, 0) >>>
-    for t in 0:m_cnt {
-        e.encode_softcap_argmax(&pass, $&u_std, t) >>>
-    }
-    pass.end() >>>
-    f := enc.submit() >>>
-    f.wait() >>>
     if copy_logits && !ffi.is_null(out_logits_ptr) {
         unsafe { ffi.memcpy(out_logits_ptr, e.logits_ptr, m_cnt * vocab * 4) }
     }
@@ -1506,7 +3464,83 @@ pub fn (e &MetalEngine) forward_decode_batch(tokens &[]int, row_pos &[]int, row_
     << 0
 }
 
+pub fn (e &MetalEngine) forward_verify_batch(slot int, tokens &[]int, start_pos int,
+                                             use_cpu_embed bool, cpu_x_ptr c_ptr,
+                                             out_logits_ptr c_ptr, copy_logits bool,
+                                             out_tokens $&[]int) int {
+    if !e.active || e.devices.len == 0 { >> errors.new("gpu_metal: engine inactive") }
+    m_cnt := tokens.len
+    if m_cnt <= 0 || m_cnt > 256 || m_cnt > e.spec.batch_cap || m_cnt > e.spec.logit_rows || slot < 0 || slot >= e.spec.kv_slots {
+        >> errors.new("gpu_metal: invalid verify batch count or slot")
+    }
+    dim := e.spec.dim
+    vocab := e.spec.vocab_size
+    if use_cpu_embed {
+        unsafe { ffi.memcpy(e.x_ptr, cpu_x_ptr, m_cnt * dim * 4) }
+    }
+    $rpos := []int{}
+    $rslot := []int{}
+    for t in 0:m_cnt {
+        rpos.push(start_pos + t)
+        rslot.push(slot)
+    }
+    if e.spec.is_moe {
+        e.run_forward_moe(tokens, 0, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, TAIL_LM_HEAD_ALL, copy_logits) >>>
+    } else if e.streaming {
+        e.run_forward_streaming(tokens, 0, true, m_cnt, use_cpu_embed, e.spec.n_embd_per_layer > 0, &rpos, &rslot, 0, TAIL_LM_HEAD_ALL, copy_logits) >>>
+    } else {
+        $u_std := []u8{}
+        u_std.resize_zero(U_STD_BYTES)
+        $u_row := []u8{}
+        u_row.resize_zero(U_ROW_BYTES)
+        $enc := e.devices[0].command_encoder() >>>
+        $pass := enc.begin_compute(&[]gpu.StorageBufferWrite{}) >>>
+        if !use_cpu_embed {
+            e.encode_embed_rows(&pass, $&u_row, tokens, 0, m_cnt) >>>
+        }
+        if e.spec.n_embd_per_layer > 0 {
+            e.encode_ple_precompute(&pass, $&u_std, $&u_row, tokens, 0, m_cnt) >>>
+        }
+        e.encode_layers(&pass, $&u_std, $&u_row, m_cnt, &rpos, &rslot, 0) >>>
+        e.encode_tail(&pass, $&u_std, m_cnt, TAIL_LM_HEAD_ALL, copy_logits) >>>
+        pass.end() >>>
+        f := enc.submit() >>>
+        f.wait() >>>
+    }
+    if copy_logits && !ffi.is_null(out_logits_ptr) {
+        unsafe { ffi.memcpy(out_logits_ptr, e.logits_ptr, m_cnt * vocab * 4) }
+    }
+    unsafe {
+        for t in 0:m_cnt {
+            out_tokens[t] = int(ffi.read_u32(e.argmax_ptr, t * 8))
+        }
+    }
+    << 0
+}
+
 pub fn (e $&MetalEngine) close() {
+    stream_io_helper_close($&e.io_helper)
+    stream_close_fd(e.stream_fd)
+    e.stream_fd = -1
+    e.streaming = false
+    e.n_resident_layers = 0
+    e.n_streamed_layers = 0
+    e.stream_ring_bytes = 0
+    e.resident_weight_bytes = 0
+    e.moe_cache_active = false
+    e.moe_cache_slots = 0
+    e.ring_buf_idx = []int{}
+    e.ring_ptrs = []c_ptr{}
+    e.stream_plans = []StreamLayerPlan{}
+    e.moe_cache_buf_idx = []int{}
+    e.moe_cache_ptrs = []c_ptr{}
+    e.moe_expert_plans = []StreamLayerPlan{}
+    unsafe {
+        if !ffi.is_null(e.moe_cache_state) {
+            ffi.free(e.moe_cache_state)
+            e.moe_cache_state = ffi.null()
+        }
+    }
     for i in 0:e.pipes.len {
         _ := e.pipes[i].close() >>> (_) { -> }
     }
@@ -1524,5 +3558,6 @@ pub fn (e $&MetalEngine) close() {
     e.logits_ptr = ffi.null()
     e.argmax_ptr = ffi.null()
     e.ple_ptr = ffi.null()
+    e.moe_logits_ptr = ffi.null()
     e.active = false
 }
