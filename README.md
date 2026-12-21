@@ -65,6 +65,11 @@ Build options:
 - **Unsupported legacy/imatrix GGUF types**: `IQ1`–`IQ4` imatrix GGUF types are not supported.
 - **CPU `f32` LoRA training only**: Post-training subcommands update LoRA adapters in `f32` on CPU (no distributed or GPU training).
 
+
+## References & Acknowledgments
+
+See [REFERENCES.md](REFERENCES.md) for the academic papers, technical specifications, and standards cited by this repository (audited and updated before every release).
+
 ## License
 
 Licensed under the [Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)).

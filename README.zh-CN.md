@@ -54,6 +54,11 @@ make test
 - **不支持的 imatrix 类型**：暂不支持 `IQ1`–`IQ4` imatrix 量化格式。
 - **CPU `f32` LoRA 训练**：后训练子命令仅在 CPU 上以 `f32` 更新 LoRA 适配器。
 
+
+## 参考文献与致谢
+
+本仓库涉及的学术论文、技术规范与开放标准完整致谢清单见 [REFERENCES.md](REFERENCES.md)（每次正式发布前强制核对并更新）。
+
 ## 许可证
 
 本项目采用 [Xu Commercial License 1.0](LICENSE) 商业授权协议（个人学习、非商业与评估用途免费；任何商业、企业、生产环境使用及 AI/ML 训练与数据挖掘均需获取书面商业授权，详见 [xulang.org](https://xulang.org)）。
